@@ -16,7 +16,7 @@ from torch.optim import Optimizer
 from lightning.pytorch.callbacks import Callback
 
 from .data import DataModule
-from .diffusion import BaseSampler, BaseTrainer, REPATrainer
+from .diffusion import BaseSampler, BaseTrainer, REPATrainer, RGTrainer
 from .utils import SimpleEMA, copy_params, filter_nograd_tensors, no_grad, record_metric, TimeProfiler
 
 
@@ -215,6 +215,12 @@ class LightningModel(pl.LightningModule):
     # sanity check before training start
     def on_train_start(self) -> None:
         self.ema_denoiser.to(torch.float32)
+        if (
+            isinstance(self.diffusion_trainer, RGTrainer)
+            and self.diffusion_trainer.teacher_mode == "ema"
+            and self.ema_tracker is None
+        ):
+            raise ValueError("RGTrainer(teacher_mode='ema') requires ema_tracker to keep ema_denoiser updated")
         if self.ema_tracker is not None:
             self.ema_tracker.setup_models(net=self.denoiser, ema_net=self.ema_denoiser)
         if self._resume_rng is not None:
@@ -262,6 +268,17 @@ class LightningModel(pl.LightningModule):
                     condition, uncondition = self.conditioner(y, metadata)
             else:
                 condition, uncondition = self.conditioner(y, metadata)
+
+        if isinstance(self.diffusion_trainer, RGTrainer):
+            step = int(self.global_step)
+            if (
+                self.ema_tracker is not None
+                and self.diffusion_trainer.teacher_mode == "ema"
+                and self.diffusion_trainer.is_rg_active(step)
+            ):
+                # Device-side wait_event (zero host sync) so EMA teacher reads freshly updated EMA weights.
+                self.ema_tracker.wait_on_current_stream()
+            metadata = dict(metadata, global_step=step)
         
         if self.profiler:
             with self.profiler.profile("training/diffusion_forward"):

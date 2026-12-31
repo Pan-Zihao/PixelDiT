@@ -440,6 +440,89 @@ class FMTrainer(BaseTrainer):
         return {"fm_loss": fm_loss, "loss": fm_loss}
 
 
+class RGTrainer(BaseTrainer):
+    """Representation Guidance (arXiv:2610.12978v1) flow-matching trainer without external REPA.
+
+    Supervises representation-dropped samples (r=0) and noisy samples (t <= rg_t_min) with plain
+    flow-matching velocity v, and shifts the target for guided samples (t > rg_t_min, ~drop_r)
+    after `rg_start_step` warm-up steps along `(rg_scale - 1) * sg(v_with_rep - v_without_rep)`.
+    """
+
+    def __init__(
+        self,
+        scheduler: BaseScheduler,
+        loss_weight_fn: Callable = constant,
+        lognorm_t: bool = True,
+        timeshift: float = 1.0,
+        null_condition_p: float = 0.1,
+        rep_drop_p: float = 0.1,
+        rg_scale: float = 1.4,
+        rg_t_min: float = 0.3,
+        rg_start_step: int = 50040,
+        teacher_mode: str = "ema",
+    ):
+        super().__init__(null_condition_p=null_condition_p)
+        if not (1.0 <= float(rg_scale) < 2.0):
+            raise ValueError(f"rg_scale must lie in [1.0, 2.0) for convergence (got {rg_scale})")
+        if not (0.0 <= float(rep_drop_p) < 1.0):
+            raise ValueError(f"rep_drop_p must lie in [0.0, 1.0) (got {rep_drop_p})")
+        if not (0.0 <= float(rg_t_min) <= 1.0):
+            raise ValueError(f"rg_t_min must lie in [0.0, 1.0] (got {rg_t_min})")
+        if int(rg_start_step) < 0:
+            raise ValueError(f"rg_start_step must be non-negative (got {rg_start_step})")
+        if teacher_mode not in ("ema", "online"):
+            raise ValueError(f"Unsupported teacher_mode={teacher_mode!r} (expected 'ema' or 'online')")
+
+        self.scheduler = scheduler
+        self.loss_weight_fn = loss_weight_fn
+        self.lognorm_t = bool(lognorm_t)
+        self.timeshift = float(timeshift)
+        self.rep_drop_p = float(rep_drop_p)
+        self.rg_scale = float(rg_scale)
+        self.rg_t_min = float(rg_t_min)
+        self.rg_start_step = int(rg_start_step)
+        self.teacher_mode = teacher_mode
+
+    def is_rg_active(self, global_step: int) -> bool:
+        return (self.rg_scale > 1.0) and (int(global_step) >= self.rg_start_step)
+
+    def _impl_trainstep(self, net, ema_net, solver, x, y, metadata=None):
+        bsz = x.shape[0]
+        if self.rep_drop_p > 0.0:
+            drop_r = torch.rand((bsz,), device=x.device) < self.rep_drop_p
+        else:
+            drop_r = None
+
+        x_t, t, v_t, alpha, sigma = _fm_inputs(x, self.scheduler, self.lognorm_t, self.timeshift)
+        out = net(x_t, t, y, rep_drop_mask=drop_r)
+
+        global_step = int((metadata or {}).get("global_step", 0))
+        if self.is_rg_active(global_step):
+            with torch.no_grad():
+                if self.teacher_mode == "ema":
+                    if ema_net is None:
+                        raise RuntimeError("RGTrainer(teacher_mode='ema') requires ema_net")
+                    delta_v = ema_net(x_t, t, y, rg_teacher=True)
+                else:
+                    v_without = net(x_t, t, y, decode_uncond_only=True)
+                    delta_v = out.detach() - v_without
+
+            rg_mask = t > self.rg_t_min
+            if drop_r is not None:
+                rg_mask = rg_mask & (~drop_r)
+            shift = (self.rg_scale - 1.0) * delta_v.detach().to(dtype=v_t.dtype)
+            v_target = v_t + torch.where(
+                rg_mask.view(-1, 1, 1, 1),
+                shift,
+                torch.zeros((), device=v_t.device, dtype=v_t.dtype),
+            )
+        else:
+            v_target = v_t
+
+        rg_loss = (self.loss_weight_fn(alpha, sigma) * (out - v_target) ** 2).mean()
+        return {"rg_loss": rg_loss, "loss": rg_loss}
+
+
 class DINOv2(nn.Module):
     def __init__(
         self,

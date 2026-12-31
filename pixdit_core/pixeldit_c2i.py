@@ -217,6 +217,7 @@ class PixDiT(nn.Module):
         num_classes=1000,
         use_pixel_abs_pos=True,
         pit_adaln_post_modulation=False,
+        bottleneck_dim: Optional[int] = None,
     ):
         super().__init__()
         self.in_channels = int(in_channels)
@@ -230,8 +231,11 @@ class PixDiT(nn.Module):
         self.num_classes = int(num_classes)
         self.use_pixel_abs_pos = bool(use_pixel_abs_pos)
         self.pit_adaln_post_modulation = bool(pit_adaln_post_modulation)
+        self.bottleneck_dim = int(bottleneck_dim) if bottleneck_dim is not None else None
         if self.pixel_depth <= 0:
             raise ValueError("PixDiT expects pixel_depth > 0 to preserve the dual-level pipeline")
+        if self.bottleneck_dim is not None and self.bottleneck_dim <= 0:
+            raise ValueError(f"bottleneck_dim must be positive (got {bottleneck_dim})")
 
         self.pixel_embedder = PixelTokenEmbedder(self.in_channels, self.pixel_hidden_size, use_pixel_abs_pos=self.use_pixel_abs_pos)
         self.s_embedder = PatchTokenEmbedder(self.in_channels * self.patch_size ** 2, self.hidden_size, bias=True)
@@ -242,6 +246,13 @@ class PixDiT(nn.Module):
         self.patch_blocks = nn.ModuleList(
             [AugmentedDiTBlock(self.hidden_size, self.num_groups) for _ in range(self.patch_depth)]
         )
+        if self.bottleneck_dim is not None:
+            # Implicit latent space bottleneck (RG Eq. 4): u = h W_down, r = u W_up.
+            self.bottleneck_down: Optional[nn.Linear] = nn.Linear(self.hidden_size, self.bottleneck_dim, bias=False)
+            self.bottleneck_up: Optional[nn.Linear] = nn.Linear(self.bottleneck_dim, self.hidden_size, bias=False)
+        else:
+            self.bottleneck_down = None
+            self.bottleneck_up = None
         self.pixel_blocks = nn.ModuleList(
             [
                 PiTBlock(
@@ -278,6 +289,9 @@ class PixDiT(nn.Module):
         for block in self.pixel_blocks:
             nn.init.zeros_(block.adaLN_modulation[0].weight)
             nn.init.zeros_(block.adaLN_modulation[0].bias)
+        if self.bottleneck_down is not None and self.bottleneck_up is not None:
+            nn.init.xavier_uniform_(self.bottleneck_down.weight)
+            nn.init.xavier_uniform_(self.bottleneck_up.weight)
 
     def _patchify(self, x: torch.Tensor) -> torch.Tensor:
         B, C, H, W = x.shape
@@ -292,22 +306,87 @@ class PixDiT(nn.Module):
         pixels = pixels.reshape(B, H // p, W // p, p, p, C)
         return pixels.permute(0, 5, 1, 3, 2, 4).contiguous().view(B, C, H, W)
 
-    def forward(self, x, t, y, s=None, mask=None):
-        B, _, H, W = x.shape
-        pos = self.fetch_pos(H // self.patch_size, W // self.patch_size, x.device)
+    def _encode_patches(
+        self,
+        x: torch.Tensor,
+        t_emb: torch.Tensor,
+        y: torch.Tensor,
+        pos,
+        mask=None,
+    ) -> torch.Tensor:
+        B = x.shape[0]
         x_patches = self._patchify(x)
-        t_emb = self.t_embedder(t.view(-1)).view(B, -1, self.hidden_size)
         y_emb = self.y_embedder(y).view(B, 1, self.hidden_size)
         c = nn.functional.silu(t_emb + y_emb)
-        if s is None:
-            s = self.s_embedder(x_patches)
-            for block in self.patch_blocks:
-                s = block(s, c, pos, mask)
-            s = nn.functional.silu(t_emb + s)
-        batch_size, length, _ = s.shape
-        s_cond = s.view(batch_size * length, self.hidden_size)
-        x_pixels = self.pixel_embedder(x, img_height=H, img_width=W, patch_size=self.patch_size)
+        s = self.s_embedder(x_patches)
+        for block in self.patch_blocks:
+            s = block(s, c, pos, mask)
+        if self.bottleneck_down is not None and self.bottleneck_up is not None:
+            s = self.bottleneck_up(self.bottleneck_down(s))
+        return s
+
+    def _decode_pixels(
+        self,
+        x_pixels: torch.Tensor,
+        s_cond: torch.Tensor,
+        B: int,
+        H: int,
+        W: int,
+        mask=None,
+    ) -> torch.Tensor:
         for blk in self.pixel_blocks:
             x_pixels = blk(x_pixels, s_cond, H, W, self.patch_size, mask)
         x_pixels = self.final_layer(x_pixels)
         return self._unpatchify(x_pixels, B, H, W)
+
+    def forward(
+        self,
+        x,
+        t,
+        y,
+        s=None,
+        mask=None,
+        rep_drop_mask: Optional[torch.Tensor] = None,
+        rg_teacher: bool = False,
+        decode_uncond_only: bool = False,
+    ):
+        B, _, H, W = x.shape
+        Hs, Ws = H // self.patch_size, W // self.patch_size
+        t_emb = self.t_embedder(t.view(-1)).view(B, -1, self.hidden_size)
+
+        if rg_teacher:
+            # Tier-A lossless RG teacher: 1x encoder + 1x pixel_embedder + single fused 2B PiT decoder pass.
+            if mask is not None:
+                raise ValueError("rg_teacher fused 2B path requires mask=None")
+            pos = self.fetch_pos(Hs, Ws, x.device)
+            r = self._encode_patches(x, t_emb, y, pos, mask=None)
+            s_with = nn.functional.silu(t_emb + r)
+            s_without = nn.functional.silu(t_emb).expand_as(s_with)
+            length = s_with.shape[1]
+            s_both = torch.cat([s_with, s_without], dim=0).reshape(2 * B * length, self.hidden_size)
+            x_pixels = self.pixel_embedder(x, img_height=H, img_width=W, patch_size=self.patch_size)
+            x_pixels_both = torch.cat([x_pixels, x_pixels], dim=0)
+            out_both = self._decode_pixels(x_pixels_both, s_both, 2 * B, H, W, mask=None)
+            v_with, v_without = out_both.chunk(2, dim=0)
+            return v_with - v_without
+
+        if decode_uncond_only:
+            # Tier-A online RG teacher branch: decode with r=0 (zero encoder compute).
+            length = Hs * Ws
+            s_without = nn.functional.silu(t_emb).expand(B, length, self.hidden_size)
+            s_cond = s_without.reshape(B * length, self.hidden_size)
+            x_pixels = self.pixel_embedder(x, img_height=H, img_width=W, patch_size=self.patch_size)
+            return self._decode_pixels(x_pixels, s_cond, B, H, W, mask=mask)
+
+        pos = self.fetch_pos(Hs, Ws, x.device)
+        if s is None:
+            r = self._encode_patches(x, t_emb, y, pos, mask=mask)
+            if rep_drop_mask is not None:
+                # Multiply by 0/1 mask (keeps encoder & bottleneck in autograd for DDP find_unused_parameters=False).
+                keep = (~rep_drop_mask).to(dtype=r.dtype).view(B, 1, 1)
+                r = r * keep
+            s = nn.functional.silu(t_emb + r)
+        batch_size, length, _ = s.shape
+        s_cond = s.reshape(batch_size * length, self.hidden_size)
+        x_pixels = self.pixel_embedder(x, img_height=H, img_width=W, patch_size=self.patch_size)
+        return self._decode_pixels(x_pixels, s_cond, B, H, W, mask=mask)

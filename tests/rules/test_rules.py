@@ -105,6 +105,12 @@ def test_network_mirrors_and_storage_discipline():
 def test_pixeldit_scientific_invariants():
     text = agents()
     for required in (
+        "Zero-REPA & Pure Pixel-Space Elegance",
+        "NO REPA (`REPA=OFF` permanently)",
+        "NO external pretrained teachers",
+        "NO external static dataset statistics or hand-crafted priors",
+        "100% zero-prior, self-contained, and learned purely end-to-end from raw pixels",
+        "Zero-REPA & Zero-External-Teacher Research Mandate",
         "pixdit_core/pixeldit_c2i.py",
         "pixdit_core/pixeldit_t2i.py",
         "tools/compute_flops.py",
