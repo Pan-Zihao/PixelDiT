@@ -180,3 +180,17 @@
 2. **Stage-4 Real `8×H200-141GB` Verification Gate**:
    - Build a clean production-equivalent FM benchmark (`tools/benchmark_h200_fm.py` + `cluster/jobs/benchmark_h200_fm.sh`) comparing matched **non-REPA FM Baseline** (`enable_profiling=True`/`False`, `bucket_cap_mb=25`, `fused=False`, `return_uint8=False`, legacy RoPE/unfold/fold) vs **Infra v1 Optimized** (sweeping `bucket_cap_mb ∈ {64, 90, 128}` + optional `CUDNN_ATTENTION` A/B) on `8×H200` (`BS=256 = 8×32`), plus real `c2i/main.py fit` + `predict` smoke!
    - Verify: continuous 25ms NVML GPU util **`>= 95%`**, Kineto merged CUDA active duty-cycle **`>= 95%`**, real step-time / MFU / projected 80ep speedup, 50K sampling speedup, VRAM headroom, and zero NaN/nonfinite values!
+
+---
+
+## 4. Stage-4 Real `8×H200-141GB` Verified Results (`pixeldit-infra-v1-fm-bench-v2`, commit `1ff0691`)
+- **Output archive**: `/mnt/fast-backup/panzihao/outputs/pixeldit/infra_v1_stage4_h200_fm_bench_v2/run/fm_benchmark/comparison.json`
+- **Production Winner Promoted**: `bucket_cap_mb = 128` (`c2i/configs/pix256_xl_norepa.yaml`), verified across all 8 Hopper SM90 L20X/H200 GPUs:
+  - **Training (`BS=256 = 8×32`, non-REPA FM, `797.4M` params, `311.19 GFLOPs/sample`)**:
+    - Official default (`profiled`): `152.24 ms/step`, `19.84%` MFU, `16.93 h / 80ep`, NVML `90.39%` (`>=95%` frac `11.6%`), Kineto `99.18%`, `21,159` CUDA events, `16` gaps `>100µs`, `37.3 / 44.3 GiB` VRAM.
+    - Unprofiled FM (`baseline`): `143.89 ms/step`, `20.99%` MFU, `16.00 h / 80ep`, NVML `95.64%` (`>=95%` frac `85.9%`), Kineto `99.65%`, `21,153` CUDA events, `8` gaps `>100µs`, `37.3 / 44.2 GiB` VRAM.
+    - **Infra v1 (`bucket128`, promoted)**: **`117.62 ms/step`** (**`1.294×` vs official default**, **`1.223×` vs unprofiled baseline**), **`25.68%` MFU**, **`13.08 h / 80ep`** (**`-3.85 h` saved vs official default**), NVML **`98.66%` mean (`min 98.03%`, `100.0%` of samples `>=95%`)**, Kineto **`99.93%` (`min 99.93%`, `0` gaps `>100µs`, `9,449` CUDA events = `-55.3%`)**, power `689.6 W`, VRAM **`32.2 / 39.6 GiB`** (`-5.1 GiB`, `100.2 GiB` physical headroom), `0` Dynamo graph breaks, 68-step multi-rank `max_loss_diff = 6.12e-5` (step 0 & 10 diff `0.0`).
+    - Exploratory Hopper `cudnn64`: `117.86 ms/step` (`+2.02%` over `bucket64` `120.24 ms`, `max_loss_diff = 1.42e-5`), reserved as clean optional follow-up once 50K sampling parity is verified under cuDNN SDPA.
+  - **50K Sampling (`FlowDPMSolverSampler`, 100 steps, CFG=3.25, interval `[0.1, 1.0]`, full 50,000 images)**:
+    - Baseline `sample32`: `1249.11 s` (`20.82 min`), `40.0 imgs/s`, Kineto `98.83%` (`108` gaps `>100µs`).
+    - **Infra v1 `sample128`**: **`1165.19 s` (`19.42 min`, `1.072×`, `-84 s`)**, `42.9 imgs/s`, Kineto **`99.98%` (`2` gaps `>100µs`)**, VRAM `14.6 / 22.4 GiB` (`117.5 GiB` physical headroom), `same_seeds = true`, `same_images = true`, **`fp_endpoint_max_abs_diff = 0.0` (bitwise identical)**.

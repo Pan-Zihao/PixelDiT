@@ -206,7 +206,7 @@ def test_cli_config_and_latest_checkpoint(tmp_path):
     assert not cli.model.enable_profiling and not cli.model.log_grad_norm
     assert cli.model.configure_optimizers()["optimizer"].defaults["fused"]
     assert cli.model.ema_tracker._stream is None
-    assert cli.trainer.strategy._ddp_kwargs["bucket_cap_mb"] == 64
+    assert cli.trainer.strategy._ddp_kwargs["bucket_cap_mb"] == 128
     assert cli.trainer.strategy._ddp_kwargs["gradient_as_bucket_view"]
     assert cli.trainer.max_steps == 400320
     assert cli.datamodule.train_dataset[0][0].dtype == torch.uint8
