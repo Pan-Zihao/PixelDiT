@@ -10,6 +10,14 @@ CKPT_PATH=""
 C2I_ROOT=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$C2I_ROOT/.." && pwd)
 export PYTHONPATH="$REPO_ROOT:${PYTHONPATH:-}"
+PIXELDIT_ENV="${PIXELDIT_ENV:-/mnt/fast-backup/panzihao/envs/pixeldit}"
+if [[ -d "$PIXELDIT_ENV/bin" ]]; then
+    export PATH="$PIXELDIT_ENV/bin:$PATH"
+    for _nv_lib in "$PIXELDIT_ENV"/lib/python*/site-packages/nvidia/*/lib; do
+        [[ -d "$_nv_lib" ]] && export LD_LIBRARY_PATH="$_nv_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    done
+    unset _nv_lib
+fi
 
 while [[ $# -gt 0 ]]; do
     case $1 in

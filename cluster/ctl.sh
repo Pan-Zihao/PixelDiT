@@ -45,6 +45,7 @@ Standalone one-shot Nebula MDL controller for PixelDiT (no persistent worker nod
   ctl.sh log <TASK_ID|OUT|JOB_NAME> [LINES]               Tail job.log (with OSS fallback; 0 = full)
   ctl.sh sync-oss <TASK_ID|OUT|JOB_NAME>                  Pull OSS H200 run outputs down into local OUT
   ctl.sh sync-env-oss                                     Pack & upload portable pixeldit virtualenv tar to OSS for H200
+  ctl.sh sync-assets-oss                                  Pack & upload offline DINOv2 hub repo + weights tar to OSS for H200
   ctl.sh resume-job [OPTS] <TASK_ID|OUT|JOB_NAME>         Losslessly resume a killed/preempted job from frozen snapshot & OSS run
   ctl.sh stop <TASK_ID|OUT|JOB_NAME>                      Stop ONLY registered pixeldit-* (522741) or rawgen-* (554774) jobs
 
@@ -60,6 +61,7 @@ Common OPTS (before OUT):
   --user-id <522741|554774>                               Nebula user_id (default: 522741; 554774 paused unless PIXELDIT_ALLOW_SECONDARY_USER=1)
   --gpus 8                                                GPUs per node (must be 8)
   --name <tag>                                            Job name = pixeldit-<tag> (522741) or rawgen-<tag> (554774)
+  --oss-data <auto|none|in256|in512>                      OSS ImageNet staging on H200 (default: auto from config)
   --approved-by-user                                      Required for live submission to a zero-quota queue
   --dry-run                                               Create read-only snapshot & package without calling nebulactl
 EOF
@@ -290,9 +292,34 @@ sync_env_oss() {
     echo "Uploaded ${OSS_BASE}/envs/pixeldit_env.tar ($sz)"
 }
 
+sync_assets_oss() {
+    load_oss_keys
+    local repo_dir="$BASE/pretrained_models/torch_hub/facebookresearch_dinov2"
+    local ckpt_file="$BASE/pretrained_models/dinov2_vitb14_pretrain.pth"
+    [[ -f "$repo_dir/hubconf.py" ]] || invalid "Missing DINOv2 hub repo at $repo_dir"
+    [[ -f "$ckpt_file" ]] || invalid "Missing DINOv2 weights at $ckpt_file"
+
+    local tmp_tar="/dev/shm/pixeldit_dinov2_$$.tar"
+    trap 'rm -f "$tmp_tar"' EXIT
+    echo "Packing offline DINOv2 repo + weights into $tmp_tar..."
+    tar -C / -cf "$tmp_tar" \
+        --exclude='*/.git' \
+        --exclude='*/__pycache__' \
+        --exclude='*.pyc' \
+        "${repo_dir#/}" \
+        "${ckpt_file#/}"
+    local sz
+    sz=$(du -h "$tmp_tar" | cut -f1)
+    echo "Uploading $tmp_tar ($sz) -> ${OSS_BASE}/assets/dinov2_vitb14.tar..."
+    oss_cli cp -f "$tmp_tar" "${OSS_BASE}/assets/dinov2_vitb14.tar" --parallel 16 --part-size 67108864 --bigfile-threshold 10737418240
+    rm -f "$tmp_tar"
+    trap - EXIT
+    echo "Uploaded ${OSS_BASE}/assets/dinov2_vitb14.tar ($sz)"
+}
+
 submit_oneshot() {
     local queue="$1" gpus="$2" job_name="$3" user_id="$4" dry_run="$5" body="$6" quota_mode="$7"
-    local resumed_from="${8:-}" resume_attempt="${9:-0}"
+    local resumed_from="${8:-}" resume_attempt="${9:-0}" oss_data="${10:-none}" oss_dinov2="${11:-0}"
     local nodes=1
     local tpl project oss_run_prefix=""
     tpl=$(queue_template "$queue")
@@ -374,6 +401,38 @@ PY
             printf '  oss cp -f "$OSS_BASE/envs/pixeldit_env.tar" /tmp/pixeldit_oss/env.tar --parallel 16 --part-size 67108864 >/dev/null\n'
             printf '  tar -xf /tmp/pixeldit_oss/env.tar -C /\n'
             printf '  rm -f /tmp/pixeldit_oss/env.tar\n'
+            printf 'fi\n'
+            printf 'PIXELDIT_OSS_DINOV2=%q\n' "$oss_dinov2"
+            printf 'PIXELDIT_OSS_DATA=%q\n' "$oss_data"
+            printf 'if [[ "$PIXELDIT_OSS_DINOV2" == "1" && ! -f /mnt/fast-backup/panzihao/pretrained_models/dinov2_vitb14_pretrain.pth ]]; then\n'
+            printf '  echo "[$(date -u +%%FT%%TZ)] Pulling offline DINOv2 assets from OSS..." | tee -a "$JOB_LOG_FILE"\n'
+            printf '  oss cp -f "$OSS_BASE/assets/dinov2_vitb14.tar" /tmp/pixeldit_oss/dinov2.tar --parallel 16 --part-size 67108864 >/dev/null\n'
+            printf '  tar -xf /tmp/pixeldit_oss/dinov2.tar -C /\n'
+            printf '  rm -f /tmp/pixeldit_oss/dinov2.tar\n'
+            printf 'fi\n'
+            printf 'if [[ "$PIXELDIT_OSS_DATA" == "in256" ]]; then\n'
+            printf '  DST_LINK=/mnt/fast-backup/panzihao/data/imagenet/irepa_memmap\n'
+            printf '  if [[ ! -f "$DST_LINK/train_images.u8" || "$(stat -c %%s "$DST_LINK/train_images.u8" 2>/dev/null || echo 0)" != "251887681536" ]]; then\n'
+            printf '    SHM_FREE_KB=$(df -k /dev/shm | awk '\''NR==2 {print $4}'\'')\n'
+            printf '    if (( SHM_FREE_KB >= 293601280 )); then\n'
+            printf '      STAGE_DIR=/dev/shm/pixeldit_data/irepa_memmap\n'
+            printf '    else\n'
+            printf '      STAGE_DIR="$DST_LINK"\n'
+            printf '    fi\n'
+            printf '    mkdir -p "$STAGE_DIR"\n'
+            printf '    echo "[$(date -u +%%FT%%TZ)] Staging ImageNet-256 memmap from OSS pmfm_memmap256 -> $STAGE_DIR..." | tee -a "$JOB_LOG_FILE"\n'
+            printf '    oss_pull_dir "oss://%s/panzihao/data/imagenet/pmfm_memmap256/" "$STAGE_DIR/"\n' "$OSS_BUCKET"
+            printf '    if [[ "$STAGE_DIR" != "$DST_LINK" ]]; then\n'
+            printf '      rm -rf "$DST_LINK" && ln -s "$STAGE_DIR" "$DST_LINK"\n'
+            printf '    fi\n'
+            printf '  fi\n'
+            printf 'elif [[ "$PIXELDIT_OSS_DATA" == "in512" ]]; then\n'
+            printf '  DST_512=/mnt/fast-backup/panzihao/data/imagenet/imagenet512\n'
+            printf '  if [[ ! -f "$DST_512/state.json" ]]; then\n'
+            printf '    mkdir -p "$DST_512"\n'
+            printf '    echo "[$(date -u +%%FT%%TZ)] Staging ImageNet-512 Arrow shards from OSS -> $DST_512..." | tee -a "$JOB_LOG_FILE"\n'
+            printf '    oss_pull_dir "oss://%s/panzihao/data/imagenet/imagenet512/" "$DST_512/"\n' "$OSS_BUCKET"
+            printf '  fi\n'
             printf 'fi\n'
             printf 'echo "[$(date -u +%%FT%%TZ)] Pulling read-only code snapshot from OSS..." | tee -a "$JOB_LOG_FILE"\n'
             printf 'rm -rf "$OUT/_code" "$OUT/GIT_COMMIT"\n'
@@ -622,10 +681,10 @@ PY
         invalid "ERROR: Nebula accepted $job_name but task_id is ambiguous or invalid. Reconcile $pkg/submit.log immediately."
     logview="https://nebula2.alibaba-inc.com/log/logview/xdl/view?task_id=$tid"
 
-    /usr/bin/python3 - "$pkg/submission.json" "$REGISTRY" "$job_name" "$queue" "$nodes" "$gpus" "$project" "$user_id" "$tid" "$logview" "$commit" "$out" "$quota_mode" "$oss_run_prefix" "$resumed_from" "$resume_attempt" <<'PY'
+    /usr/bin/python3 - "$pkg/submission.json" "$REGISTRY" "$job_name" "$queue" "$nodes" "$gpus" "$project" "$user_id" "$tid" "$logview" "$commit" "$out" "$quota_mode" "$oss_run_prefix" "$resumed_from" "$resume_attempt" "$oss_data" "$oss_dinov2" <<'PY'
 import json, os, sys, time
 (sub_path, reg_path, jn, q, nodes, gpus, proj, uid, tid, lv,
- commit, out, quota_mode, oss_prefix, resumed_from, resume_attempt) = sys.argv[1:]
+ commit, out, quota_mode, oss_prefix, resumed_from, resume_attempt, oss_data, oss_dinov2) = sys.argv[1:]
 os.makedirs(os.path.dirname(reg_path), exist_ok=True)
 rec = {
     "job_name": jn,
@@ -641,6 +700,8 @@ rec = {
     "out": out,
     "approved_by_user": True,
     "quota_mode": quota_mode,
+    "oss_data": oss_data,
+    "oss_dinov2": int(oss_dinov2),
     "submitted_at": time.strftime("%Y-%m-%d %H:%M:%S"),
 }
 if oss_prefix:
@@ -691,7 +752,7 @@ validate_optional_paths() {
 launch_job() {
     local job="$1"
     shift
-    local queue="" gpus=8 tag="" dry_run=0 approved=0
+    local queue="" gpus=8 tag="" dry_run=0 approved=0 oss_data="auto"
     local user_id="${PIXELDIT_USER_ID:-$PRIMARY_USER_ID}"
     while (( $# > 0 )); do
         case "$1" in
@@ -699,6 +760,7 @@ launch_job() {
             --user-id) user_id=${2:?Missing user-id}; shift 2 ;;
             --gpus|--gpus-per-node) gpus=${2:?Missing gpus}; shift 2 ;;
             --name) tag=${2:?Missing name}; shift 2 ;;
+            --oss-data) oss_data=${2:?Missing oss-data}; shift 2 ;;
             --approved-by-user) approved=1; shift ;;
             --dry-run) dry_run=1; shift ;;
             --) shift; break ;;
@@ -706,6 +768,10 @@ launch_job() {
             *) break ;;
         esac
     done
+    case "$oss_data" in
+        auto|none|in256|in512) ;;
+        *) invalid "Invalid --oss-data '$oss_data' (expected auto, none, in256, or in512)" ;;
+    esac
     [[ -n "$queue" ]] || invalid "Missing required --queue <pailitao_aigc_l20z_subdomain|A800_AIGC_infer|A100_AIGC_infer|A100_AIGC_infer_1|content_aigc_new_h20_na61>"
     validate_user_id "$user_id"
     queue_template "$queue" >/dev/null
@@ -809,8 +875,25 @@ launch_job() {
         fi
     fi
 
+    local oss_dinov2=0
+    case "$job" in
+        c2i)
+            oss_dinov2=1
+            if [[ "$oss_data" == "auto" ]]; then
+                if [[ "$cfg" == *512* ]]; then oss_data="in512"; else oss_data="in256"; fi
+            fi
+            ;;
+        check)
+            oss_dinov2=1
+            [[ "$oss_data" == "auto" ]] && oss_data="none"
+            ;;
+        *)
+            [[ "$oss_data" == "auto" ]] && oss_data="none"
+            ;;
+    esac
+
     snapshot "$output"
-    submit_oneshot "$queue" "$gpus" "$job_name" "$user_id" "$dry_run" "$body" "$quota_mode"
+    submit_oneshot "$queue" "$gpus" "$job_name" "$user_id" "$dry_run" "$body" "$quota_mode" "" 0 "$oss_data" "$oss_dinov2"
 }
 
 resume_job() {
@@ -843,12 +926,14 @@ fields = {
     "commit": str(rec.get("commit", "")),
     "out": str(rec.get("out", "")),
     "prev_attempt": str(int(rec.get("resume_attempt", 0))),
+    "oss_data": str(rec.get("oss_data", "none")),
+    "oss_dinov2": str(int(rec.get("oss_dinov2", 0))),
 }
 for k, v in fields.items():
     print("{}={}".format(k, shlex.quote(v)))
 PY
     )
-    local prev_tid="" prev_job_name="" queue="" gpus="" user_id="" prev_attempt=0
+    local prev_tid="" prev_job_name="" queue="" gpus="" user_id="" prev_attempt=0 oss_data="none" oss_dinov2=0
     eval "$parsed"
 
     [[ -n "$prev_tid" && -n "$queue" && -n "$out" && -n "$commit" ]] ||
@@ -921,7 +1006,7 @@ PY
         rm -f "$out/exit_code" "$out/exit_code.rank0"
     fi
 
-    submit_oneshot "$queue" "$gpus" "$job_name" "$user_id" "$dry_run" "$body" "$quota_mode" "$prev_tid" "$next_attempt"
+    submit_oneshot "$queue" "$gpus" "$job_name" "$user_id" "$dry_run" "$body" "$quota_mode" "$prev_tid" "$next_attempt" "$oss_data" "$oss_dinov2"
 }
 
 cmd=${1:-help}
@@ -964,6 +1049,10 @@ case "$cmd" in
     sync-env-oss)
         (( $# == 0 )) || invalid "Usage: ctl.sh sync-env-oss"
         sync_env_oss
+        ;;
+    sync-assets-oss)
+        (( $# == 0 )) || invalid "Usage: ctl.sh sync-assets-oss"
+        sync_assets_oss
         ;;
     launch-c2i|launch-c2i-predict|launch-t2i|launch-check|launch-job)
         launch_job "${cmd#launch-}" "$@"

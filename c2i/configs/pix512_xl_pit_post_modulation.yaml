@@ -94,7 +94,7 @@ data:
   train_dataset:
     class_path: src.data.CustomINH5Dataset
     init_args:
-      data_dir: ./imagenet512_data
+      data_dir: /mnt/fast-backup/panzihao/data/imagenet/imagenet512
   eval_dataset:
     class_path: src.data.ClassLabelRandomNDataset
     init_args:

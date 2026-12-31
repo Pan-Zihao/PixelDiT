@@ -387,13 +387,31 @@ def time_shift_fn(t, timeshift=1.0):
 
 
 class DINOv2(nn.Module):
-    def __init__(self, model_name: str = "dinov2_vitb14", base_patch_size=16):
+    def __init__(
+        self,
+        model_name: str = "dinov2_vitb14",
+        base_patch_size=16,
+        local_repo_dir: Optional[str] = None,
+        checkpoint_path: Optional[str] = None,
+    ):
         super().__init__()
-        self.encoder = torch.hub.load(
-            "facebookresearch/dinov2",
-            model_name,
-            trust_repo=True,
-        )
+        repo_dir = self._resolve_local_repo(local_repo_dir)
+        ckpt_path = self._resolve_local_checkpoint(model_name, checkpoint_path)
+        if repo_dir is not None and ckpt_path is not None:
+            self.encoder = torch.hub.load(
+                repo_dir,
+                model_name,
+                source="local",
+                pretrained=False,
+            )
+            state_dict = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            self.encoder.load_state_dict(state_dict, strict=True)
+        else:
+            self.encoder = torch.hub.load(
+                "facebookresearch/dinov2",
+                model_name,
+                trust_repo=True,
+            )
         self.encoder = self.encoder.to(torch.bfloat16)
         self.pos_embed = copy.deepcopy(self.encoder.pos_embed)
         self.encoder.head = torch.nn.Identity()
@@ -401,6 +419,40 @@ class DINOv2(nn.Module):
         self.precomputed_pos_embed = dict()
         self.base_patch_size = base_patch_size
         self.encoder.compile()
+
+    @staticmethod
+    def _resolve_local_repo(explicit_dir: Optional[str]) -> Optional[str]:
+        pretrained_root = os.environ.get("PIXELDIT_PRETRAINED", "/mnt/fast-backup/panzihao/pretrained_models")
+        torch_home = os.environ.get("TORCH_HOME") or ""
+        candidates = [
+            explicit_dir,
+            os.environ.get("PIXELDIT_DINOV2_REPO"),
+            os.path.join(pretrained_root, "torch_hub", "facebookresearch_dinov2"),
+            os.path.join(torch_home, "hub", "facebookresearch_dinov2_main") if torch_home else None,
+            os.path.join(torch_home, "facebookresearch_dinov2") if torch_home else None,
+        ]
+        for cand in candidates:
+            if cand and os.path.isfile(os.path.join(cand, "hubconf.py")):
+                return cand
+        return None
+
+    @staticmethod
+    def _resolve_local_checkpoint(model_name: str, explicit_path: Optional[str]) -> Optional[str]:
+        pretrained_root = os.environ.get("PIXELDIT_PRETRAINED", "/mnt/fast-backup/panzihao/pretrained_models")
+        torch_home = os.environ.get("TORCH_HOME") or ""
+        fname = f"{model_name}_pretrain.pth"
+        candidates = [
+            explicit_path,
+            os.environ.get("PIXELDIT_DINOV2_CKPT"),
+            os.path.join(pretrained_root, fname),
+            os.path.join(pretrained_root, "torch_hub", "checkpoints", fname),
+            os.path.join(pretrained_root, "checkpoints", fname),
+            os.path.join(torch_home, "hub", "checkpoints", fname) if torch_home else None,
+        ]
+        for cand in candidates:
+            if cand and os.path.isfile(cand):
+                return cand
+        return None
 
     @torch.autocast(device_type="cuda", dtype=torch.bfloat16)
     def forward(self, x, resize=True):

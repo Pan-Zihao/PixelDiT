@@ -84,15 +84,19 @@ Reuses the Tri-AI collaboration discipline from §2 (same `env.sh` + `TMPDIR=/de
 
 ## 4. PixelDiT Scientific Protocol & Standing Architecture Invariants
 - **Pinned Portable Runtime**:
-  - Environment: `/mnt/fast-backup/panzihao/envs/pixeldit` (Python `3.12.15` backed by `/mnt/fast-backup/panzihao/envs/h3/bin/python3.12`, PyTorch `2.9.1+cu128`, Lightning `2.5.0.post0`, verified on both A100 SM80 and H200 SM90).
+  - Environment: `/mnt/fast-backup/panzihao/envs/pixeldit` (Python `3.12.15` backed by `/mnt/fast-backup/panzihao/envs/h3/bin/python3.12`, PyTorch `2.9.1+cu128`, Lightning `2.5.0.post0`, `jsonargparse 4.55.0`, `pyarrow 27.0.0`, verified on both A100 SM80 and H200 SM90). Prepend `$PIXELDIT_ENV/lib/python*/site-packages/nvidia/*/lib` to `LD_LIBRARY_PATH` locally (handled automatically by `cluster/common.sh` and `c2i/train_c2i.sh`) so host cuDNN 9.0 never shadows bundled cuDNN 9.10.2.
   - Test command: `/mnt/fast-backup/panzihao/envs/pixeldit/bin/python -m pytest -q`.
 - **Dual-Level PixelDiT Architecture Contract**:
   - Core models live in `pixdit_core/` (`PixDiT` in `pixdit_core/pixeldit_c2i.py`, `PixDiT_T2I` in `pixdit_core/pixeldit_t2i.py`, shared blocks in `pixdit_core/modules.py`). Do NOT introduce PixelDiT2 grounding/DINOv3 dependencies into PixelDiT unless explicitly requested as a separate ablation.
   - Reference C2I anchor: **PixelDiT-XL** (`patch_size=16`, `hidden_size=1152`, `patch_depth=26`, `pixel_depth=4`, `pixel_hidden_size=16`, `797.4M` params, `311.19 GFLOPs` at `256×256`), with optional `pit_adaln_post_modulation: true` for training stability (`c2i/configs/pix{256,512}_xl*.yaml`).
   - Reference T2I anchor: **PixelDiT-T2I** (`1.3B` params, Gemma-2-2B text encoder + MM-DiT + PiT, `t2i/configs/PixelDiT_{512,1024}px_*.yaml`).
-- **Pre-Training Budget & Verification Gates**:
+- **Pre-Training Budget, Reused Bit-Exact ImageNet Data & Verification Gates**:
   - Verify parameter count and single-forward GFLOPs via `tools/compute_flops.py` before launching new architectural variants.
-  - Shared local & OSS assets: ImageNet data under `/mnt/fast-backup/panzihao/data/imagenet/` (and `oss://plt-video-generation/panzihao/data/imagenet/`), ADM reference stats & evaluator under `/mnt/fast-backup/panzihao/pretrained_models/adm_eval/` + `/mnt/fast-backup/panzihao/envs/adm_eval`, DINOv2 weights (`dinov2_vitb14_pretrain.pth`), and Gemma-2 (`gemma-2-2b-it/`).
+  - **Reused Bit-Exact ImageNet Assets (Zero Redundant Disk / Zero Proxy Traffic)**:
+    - **ImageNet-256 (`1,281,167` ADM `center_crop_arr(256)` uint8 RGB)**: local `/mnt/fast-backup/panzihao/data/imagenet/irepa_memmap` == OSS `oss://plt-video-generation/panzihao/data/imagenet/pmfm_memmap256/` (verified `0` pixel diff vs ADM `center_crop_arr(256)` on `images/train`, bit-exact `0.0` float32 parity with HDF5 via `MemmapImageNetDataset` / `CustomINH5Dataset`; staged into H200 `/dev/shm` RAM automatically by `cluster/ctl.sh`).
+    - **ImageNet-512 (`1,281,167` ADM `center_crop_arr(512)` RGB PNGs in 990 Arrow shards)**: local `/mnt/fast-backup/panzihao/data/imagenet/imagenet512` == OSS `oss://plt-video-generation/panzihao/data/imagenet/imagenet512/` (verified `0` pixel diff vs ADM `center_crop_arr(512)` on `images/train`, bit-exact `0.0` float32 parity via `ArrowImageNetDataset` / `CustomINH5Dataset`).
+    - **Offline REPA Encoder (`dinov2_vitb14`)**: local `/mnt/fast-backup/panzihao/pretrained_models/{torch_hub/facebookresearch_dinov2,dinov2_vitb14_pretrain.pth}` + OSS `oss://plt-video-generation/panzihao/pixeldit/assets/dinov2_vitb14.tar` (loaded offline with `strict=True` in `c2i/src/diffusion.py`).
+    - **ADM Evaluation Suite**: `/mnt/fast-backup/panzihao/envs/adm_eval` (`tf 2.15.1`) + `/mnt/fast-backup/panzihao/pretrained_models/adm_eval/{evaluator.py,classify_image_graph_def.pb,VIRTUAL_imagenet256_labeled.npz}`; T2I text encoder `gemma-2-2b-it/`.
 - **Truthful Evaluation & Checkpoint Lineage**:
   - Primary C2I metric: 50K-sample **gFID** via ADM evaluation suite (`FlowDPMSolverSampler`, 100 steps, fixed seed `--per_run_seed=false --seed_everything=<fixed>` matching the baseline recipe).
   - Primary T2I metrics: **GenEval** & **DPG-Bench** at `512×512` / `1024×1024`.

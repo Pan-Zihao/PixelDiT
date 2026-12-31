@@ -71,6 +71,7 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 export HF_HUB_OFFLINE=1
 export HF_ENDPOINT=https://hf-mirror.com
+export WANDB_MODE="${WANDB_MODE:-offline}"
 
 export PIXELDIT_BASE=/mnt/fast-backup/panzihao
 export PIXELDIT_REPO="$PIXELDIT_BASE/code/PixelDiT"
@@ -81,6 +82,8 @@ export PIXELDIT_ENV="$PIXELDIT_BASE/envs/pixeldit"
 export PIXELDIT_PY="$PIXELDIT_ENV/bin/python"
 export PIXELDIT_DATA="${PIXELDIT_DATA:-$PIXELDIT_BASE/data/imagenet}"
 export PIXELDIT_PRETRAINED="${PIXELDIT_PRETRAINED:-$PIXELDIT_BASE/pretrained_models}"
+export PIXELDIT_DINOV2_REPO="${PIXELDIT_DINOV2_REPO:-$PIXELDIT_PRETRAINED/torch_hub/facebookresearch_dinov2}"
+export PIXELDIT_DINOV2_CKPT="${PIXELDIT_DINOV2_CKPT:-$PIXELDIT_PRETRAINED/dinov2_vitb14_pretrain.pth}"
 export PIXELDIT_OUT_BASE="$PIXELDIT_BASE/outputs/pixeldit"
 
 export PATH="$PIXELDIT_ENV/bin:$PATH"

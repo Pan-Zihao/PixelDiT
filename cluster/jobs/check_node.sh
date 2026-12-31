@@ -56,6 +56,18 @@ with torch.autocast("cuda", dtype=torch.bfloat16):
 loss.backward()
 assert out.shape == x.shape and torch.isfinite(loss), (out.shape, loss)
 print("Compiled PixDiT forward/backward PASS:", tuple(out.shape), "loss=", float(loss))
+
+# Verify offline DINOv2 REPA encoder if staged on node
+import pathlib
+if pathlib.Path(os.environ.get("PIXELDIT_DINOV2_CKPT", "")).is_file():
+    sys.path.insert(0, os.path.join(os.environ["PIXELDIT_ROOT"], "c2i"))
+    from src.diffusion import DINOv2
+    dino = DINOv2().cuda().eval()
+    raw = torch.rand(2, 3, 256, 256, device="cuda")
+    with torch.no_grad():
+        feat = dino(raw)
+    assert feat.shape == (2, 256, 768) and torch.isfinite(feat).all(), feat.shape
+    print("Offline DINOv2 REPA encoder PASS:", tuple(feat.shape))
 PY
 
 echo "=== Running 8-GPU NCCL all_reduce verification ==="

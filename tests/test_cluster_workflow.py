@@ -317,6 +317,9 @@ def test_dirty_worktree_rejected_and_clean_dry_run_h200_snapshot(tmp_path):
 
     run_sh = (out / "_nebula" / "run.sh").read_text(encoding="utf-8")
     assert "pixeldit_env.tar" in run_sh
+    assert "dinov2_vitb14.tar" in run_sh
+    assert "pmfm_memmap256" in run_sh
+    assert "PIXELDIT_OSS_DATA=in256" in run_sh
     assert "_OSS_COMPLETE" in run_sh
     assert "handle_preempt" in run_sh
     assert "chmod -R a-w" in run_sh

@@ -1,6 +1,9 @@
 # Modified from https://github.com/MCG-NJU/PixNerd and https://github.com/End2End-Diffusion/REPA-E/
 
+import collections
 import copy
+import glob
+import hashlib
 import io
 import json
 import os
@@ -8,6 +11,7 @@ import random
 import re
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, List, Optional, Union
 
 import h5py
@@ -19,29 +23,278 @@ from lightning.pytorch.utilities.types import EVAL_DATALOADERS, TRAIN_DATALOADER
 from torch.utils.data import DataLoader, Dataset, IterableDataset
 
 
-class CustomINH5Dataset(Dataset):
-    """HDF5 ImageNet dataset with optional random horizontal flips."""
+def _uint8_chw_to_sample(image_chw: np.ndarray, target: int, random_flip: bool = False):
+    """Shared tensor conversion ensuring bitwise-exact parity across all ImageNet backends."""
+    if random_flip and torch.rand(1).item() < 0.5:
+        # Flip the width axis of the CHW image.
+        image_chw = np.ascontiguousarray(image_chw[..., ::-1])
+    else:
+        image_chw = np.ascontiguousarray(image_chw)
+
+    image_tensor = torch.from_numpy(image_chw).float() / 255.0
+    normalized_image = (image_tensor - 0.5) / 0.5
+
+    target_int = int(target)
+    metadata = {
+        "raw_image": image_tensor,
+        "class": target_int,
+    }
+    return normalized_image, target_int, metadata
+
+
+class MemmapImageNetDataset(Dataset):
+    """Preprocessed uint8 memmap ImageNet dataset (ADM center-cropped, bit-exact with HDF5).
+
+    Expects `data_dir` containing:
+      - `meta.json`: {"images": [N, H, W, 3], ...}
+      - `train_images.u8`: raw uint8 array of shape (N, H, W, 3) in RGB order
+      - `train_labels.i16`: raw int16 array of shape (N,) with class indices in [0, 999]
+    """
 
     def __init__(self, data_dir: str, random_flip: bool = False):
-        PIL.Image.init()
-        self.random_flip = random_flip
-        supported_ext = PIL.Image.EXTENSION.keys() | {'.npy'}
-
         self.data_dir = data_dir
-        self.h5_path = os.path.join(self.data_dir, "images.h5")
-        self.h5_json_path = os.path.join(self.data_dir, "images_h5.json")
-        self.h5f = h5py.File(self.h5_path, 'r')
+        self.random_flip = bool(random_flip)
+        meta_path = os.path.join(self.data_dir, "meta.json")
+        self.images_path = os.path.join(self.data_dir, "train_images.u8")
+        self.labels_path = os.path.join(self.data_dir, "train_labels.i16")
 
-        with open(self.h5_json_path, 'r') as f:
-            self.h5_json = json.load(f)
-        self.filelist = {fname for fname in self.h5_json}
-        self.filelist = sorted(fname for fname in self.filelist if self._file_ext(fname) in supported_ext)
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        shape = meta["images"]
+        if len(shape) != 4 or int(shape[3]) != 3:
+            raise ValueError(f"Expected [N, H, W, 3] in {meta_path}, got {shape}")
+        self.count, self.height, self.width, self.channels = (int(v) for v in shape)
+        self.nbytes = self.height * self.width * self.channels
 
-        labels = self._load_h5_file("dataset.json")["labels"]
-        labels = dict(labels)
-        labels = [labels[fname.replace('\\', '/')] for fname in self.filelist]
-        labels = np.array(labels)
-        self.labels = labels.astype({1: np.int64, 2: np.float32}[labels.ndim])
+        self.labels = np.fromfile(self.labels_path, dtype=np.int16).astype(np.int64)
+        if len(self.labels) != self.count:
+            raise ValueError(
+                f"Label count mismatch in {self.labels_path}: {len(self.labels)} != {self.count}"
+            )
+        actual_bytes = os.path.getsize(self.images_path)
+        expected_bytes = self.count * self.nbytes
+        if actual_bytes != expected_bytes:
+            raise ValueError(
+                f"Image memmap size mismatch in {self.images_path}: {actual_bytes} != {expected_bytes}"
+            )
+        # Opened lazily inside each DataLoader worker so fork/spawn stays safe.
+        self._fd: Optional[int] = None
+
+    def __len__(self):
+        return self.count
+
+    def __del__(self):
+        fd = getattr(self, "_fd", None)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            self._fd = None
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_fd"] = None
+        return state
+
+    def __getitem__(self, index):
+        if index < 0:
+            index += self.count
+        if index < 0 or index >= self.count:
+            raise IndexError(f"Sample index {index} out of range [0, {self.count})")
+        if self._fd is None:
+            self._fd = os.open(self.images_path, os.O_RDONLY)
+        buf = np.empty((self.height, self.width, self.channels), dtype=np.uint8)
+        nread = os.preadv(self._fd, [buf], int(index) * self.nbytes)
+        if nread != self.nbytes:
+            raise IOError(f"Short read for sample {index}: {nread} != {self.nbytes}")
+        image_chw = buf.transpose(2, 0, 1)
+        return _uint8_chw_to_sample(image_chw, int(self.labels[index]), random_flip=self.random_flip)
+
+
+class ArrowImageNetDataset(Dataset):
+    """Preprocessed HuggingFace Arrow ImageNet dataset (e.g., ADM 512x512 shards).
+
+    Reads `data-*-of-*.arrow` shards using zero-copy PyArrow IPC stream memory maps
+    with a small per-worker LRU shard cache and bitwise-exact sample formatting.
+    """
+
+    def __init__(self, data_dir: str, random_flip: bool = False, max_cached_shards: int = 2):
+        import pyarrow as pa
+        import pyarrow.ipc as ipc
+
+        self.data_dir = os.path.abspath(data_dir)
+        self.random_flip = bool(random_flip)
+        self.max_cached_shards = max(1, int(max_cached_shards))
+
+        state_path = os.path.join(self.data_dir, "state.json")
+        fingerprint = ""
+        if os.path.isfile(state_path):
+            with open(state_path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            fingerprint = str(state.get("_fingerprint", ""))
+            shard_names = [entry["filename"] for entry in state.get("_data_files", [])]
+            self.shard_paths = [os.path.join(self.data_dir, name) for name in shard_names]
+        else:
+            self.shard_paths = sorted(glob.glob(os.path.join(self.data_dir, "data-*-of-*.arrow")))
+            if not self.shard_paths:
+                self.shard_paths = sorted(glob.glob(os.path.join(self.data_dir, "*.arrow")))
+        if not self.shard_paths:
+            raise FileNotFoundError(f"No .arrow shards found in {self.data_dir}")
+
+        counts = self._load_or_build_shard_counts(pa, ipc, fingerprint)
+        self.shard_counts = [int(c) for c in counts]
+        self._cum_rows = np.cumsum(self.shard_counts, dtype=np.int64)
+        self.count = int(self._cum_rows[-1]) if len(self._cum_rows) > 0 else 0
+        self._shard_cache: Optional[collections.OrderedDict] = None
+
+    def _index_cache_path(self, fingerprint: str) -> str:
+        sig_src = f"{os.path.realpath(self.data_dir)}:{fingerprint}:{len(self.shard_paths)}"
+        digest = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:16]
+        tmp_dir = os.environ.get("TMPDIR") or "/tmp"
+        return os.path.join(tmp_dir, f"pixeldit_arrow_index_{digest}.json")
+
+    def _load_or_build_shard_counts(self, pa, ipc, fingerprint: str) -> List[int]:
+        expected_names = [os.path.basename(p) for p in self.shard_paths]
+        candidates = [
+            os.path.join(self.data_dir, "arrow_index.json"),
+            self._index_cache_path(fingerprint),
+        ]
+        for cand in candidates:
+            if os.path.isfile(cand):
+                try:
+                    with open(cand, "r", encoding="utf-8") as f:
+                        cached = json.load(f)
+                    if cached.get("files") == expected_names and len(cached.get("counts", [])) == len(expected_names):
+                        return [int(c) for c in cached["counts"]]
+                except Exception:
+                    pass
+
+        def _count_one(path: str) -> int:
+            with pa.memory_map(path, "r") as src:
+                reader = ipc.open_stream(src)
+                n = 0
+                for batch in reader:
+                    n += batch.num_rows
+                return n
+
+        workers = min(16, max(1, len(self.shard_paths)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            counts = list(pool.map(_count_one, self.shard_paths))
+
+        payload = {"files": expected_names, "counts": counts, "total": sum(counts)}
+        cache_dst = candidates[1]
+        try:
+            os.makedirs(os.path.dirname(cache_dst), exist_ok=True)
+            tmp_dst = f"{cache_dst}.tmp.{os.getpid()}"
+            with open(tmp_dst, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp_dst, cache_dst)
+        except OSError:
+            pass
+        return counts
+
+    def __len__(self):
+        return self.count
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_shard_cache"] = None
+        return state
+
+    def _get_table(self, shard_idx: int):
+        if self._shard_cache is None:
+            self._shard_cache = collections.OrderedDict()
+        if shard_idx in self._shard_cache:
+            tbl = self._shard_cache.pop(shard_idx)
+            self._shard_cache[shard_idx] = tbl
+            return tbl
+        import pyarrow as pa
+        import pyarrow.ipc as ipc
+
+        with pa.memory_map(self.shard_paths[shard_idx], "r") as src:
+            tbl = ipc.open_stream(src).read_all()
+        self._shard_cache[shard_idx] = tbl
+        while len(self._shard_cache) > self.max_cached_shards:
+            self._shard_cache.popitem(last=False)
+        return tbl
+
+    def __getitem__(self, index):
+        if index < 0:
+            index += self.count
+        if index < 0 or index >= self.count:
+            raise IndexError(f"Sample index {index} out of range [0, {self.count})")
+        shard_idx = int(np.searchsorted(self._cum_rows, index, side="right"))
+        prev_total = int(self._cum_rows[shard_idx - 1]) if shard_idx > 0 else 0
+        local_idx = int(index) - prev_total
+        tbl = self._get_table(shard_idx)
+        img_cell = tbl["image"][local_idx].as_py()
+        raw_bytes = img_cell["bytes"] if isinstance(img_cell, dict) else img_cell
+        with PIL.Image.open(io.BytesIO(raw_bytes)) as pil_img:
+            image_hwc = np.array(pil_img.convert("RGB"), dtype=np.uint8)
+        image_chw = image_hwc.transpose(2, 0, 1)
+        target = int(tbl["label"][local_idx].as_py())
+        return _uint8_chw_to_sample(image_chw, target, random_flip=self.random_flip)
+
+
+class CustomINH5Dataset(Dataset):
+    """ImageNet dataset supporting HDF5 (REPA-E), uint8 memmap, Arrow shards, and ImageFolder.
+
+    Preserves bitwise-identical output format `(normalized_image, target, metadata)` across all
+    backends so existing preprocessed ImageNet caches can be reused with zero divergence.
+    """
+
+    def __init__(self, data_dir: str, random_flip: bool = False, image_size: Optional[int] = None):
+        PIL.Image.init()
+        self.random_flip = bool(random_flip)
+        self.data_dir = data_dir
+        self._delegate: Optional[Dataset] = None
+        self.h5f = None
+
+        h5_path = os.path.join(self.data_dir, "images.h5")
+        h5_json_path = os.path.join(self.data_dir, "images_h5.json")
+        if os.path.isfile(h5_path) and os.path.isfile(h5_json_path):
+            supported_ext = PIL.Image.EXTENSION.keys() | {'.npy'}
+            self.h5_path = h5_path
+            self.h5_json_path = h5_json_path
+            self.h5f = h5py.File(self.h5_path, 'r')
+
+            with open(self.h5_json_path, 'r') as f:
+                self.h5_json = json.load(f)
+            self.filelist = {fname for fname in self.h5_json}
+            self.filelist = sorted(fname for fname in self.filelist if self._file_ext(fname) in supported_ext)
+
+            labels = self._load_h5_file("dataset.json")["labels"]
+            labels = dict(labels)
+            labels = [labels[fname.replace('\\', '/')] for fname in self.filelist]
+            labels = np.array(labels)
+            self.labels = labels.astype({1: np.int64, 2: np.float32}[labels.ndim])
+            return
+
+        if (
+            os.path.isfile(os.path.join(self.data_dir, "train_images.u8"))
+            and os.path.isfile(os.path.join(self.data_dir, "train_labels.i16"))
+            and os.path.isfile(os.path.join(self.data_dir, "meta.json"))
+        ):
+            self._delegate = MemmapImageNetDataset(self.data_dir, random_flip=self.random_flip)
+            return
+
+        if glob.glob(os.path.join(self.data_dir, "*.arrow")):
+            self._delegate = ArrowImageNetDataset(self.data_dir, random_flip=self.random_flip)
+            return
+
+        if os.path.isdir(os.path.join(self.data_dir, "train")):
+            self._delegate = ImageFolderDataset(
+                self.data_dir,
+                image_size=int(image_size) if image_size is not None else 256,
+                random_flip=self.random_flip,
+            )
+            return
+
+        raise FileNotFoundError(
+            f"Unsupported ImageNet data_dir '{self.data_dir}': expected HDF5 (images.h5 + images_h5.json), "
+            f"memmap (train_images.u8 + train_labels.i16 + meta.json), Arrow shards (*.arrow), or ImageFolder (train/)."
+        )
 
     def _load_h5_file(self, path):
         if path.endswith('.png'):
@@ -56,31 +309,28 @@ class CustomINH5Dataset(Dataset):
         return rtn
 
     def __len__(self):
+        if self._delegate is not None:
+            return len(self._delegate)
         return len(self.filelist)
 
     def _file_ext(self, fname):
         return os.path.splitext(fname)[1].lower()
 
     def __del__(self):
-        self.h5f.close()
+        h5f = getattr(self, "h5f", None)
+        if h5f is not None:
+            try:
+                h5f.close()
+            except Exception:
+                pass
+            self.h5f = None
 
     def __getitem__(self, index):
+        if self._delegate is not None:
+            return self._delegate[index]
         image_fname = self.filelist[index]
         image = self._load_h5_file(image_fname)
-
-        if self.random_flip and torch.rand(1).item() < 0.5:
-            # Flip the width axis of the CHW image.
-            image = np.ascontiguousarray(image[..., ::-1])
-
-        image_tensor = torch.from_numpy(image).float() / 255.0
-        normalized_image = (image_tensor - 0.5) / 0.5
-
-        target = int(self.labels[index])
-        metadata = {
-            "raw_image": image_tensor,
-            "class": target,
-        }
-        return normalized_image, target, metadata
+        return _uint8_chw_to_sample(image, int(self.labels[index]), random_flip=self.random_flip)
 
 
 def center_crop_arr(pil_image, image_size):
@@ -122,11 +372,8 @@ class ImageFolderDataset(Dataset):
     def __getitem__(self, index):
         image, target = self.dataset[index]
         image = center_crop_arr(image.convert("RGB"), self.image_size)
-        if self.random_flip and random.random() < 0.5:
-            image = image.transpose(PIL.Image.FLIP_LEFT_RIGHT)
-        image_tensor = torch.from_numpy(np.array(image)).permute(2, 0, 1).float() / 255.0
-        normalized_image = (image_tensor - 0.5) / 0.5
-        return normalized_image, target, {"raw_image": image_tensor, "class": target}
+        image_chw = np.array(image, dtype=np.uint8).transpose(2, 0, 1)
+        return _uint8_chw_to_sample(image_chw, int(target), random_flip=self.random_flip)
 
 
 def _clean_filename(s: str) -> str:
