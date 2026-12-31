@@ -1,6 +1,7 @@
 # Modified from https://github.com/MCG-NJU/PixNerd
 
 import os
+import signal
 import sys
 import torch
 import time
@@ -93,9 +94,10 @@ def _derive_run_seed(rank: int, seed_file: str):
 
 
 class ReWriteRootSaveConfigCallback(SaveConfigCallback):
-    def save_config(self, trainer: Trainer, pl_module: LightningModule, stage: str) -> None:
+    def save_config(self, trainer: Trainer, pl_module: LightningModule, stage: Any) -> None:
         stamp = time.strftime('%y%m%d%H%M')
-        file_path = os.path.join(trainer.default_root_dir, f"config-{stage}-{stamp}.yaml")
+        stage_name = getattr(stage, "value", str(stage))
+        file_path = os.path.join(trainer.default_root_dir, f"config-{stage_name}-{stamp}.yaml")
         self.parser.save(
             self.config, file_path, skip_none=False, overwrite=self.overwrite, multifile=self.multifile
         )
@@ -222,6 +224,7 @@ class ReWriteRootDirCli(LightningCLI):
         config_trainer.default_root_dir = default_root_dir
 
         enable_per_run_seed = self._get(self.config_init, "per_run_seed", default=True)
+        configured_seed = self._get(self.config, "seed_everything", default=None)
         self.run_seed = None
         if enable_per_run_seed:
             # Use a shared seed for this launch and record it on rank zero.
@@ -239,14 +242,33 @@ class ReWriteRootDirCli(LightningCLI):
                     logger.info(f"Saved run seed {self.run_seed} to {seed_file}")
                 except Exception as e:
                     logger.warning(f"Failed to save run seed: {e}")
+        elif self.subcommand == "fit":
+            if not (isinstance(configured_seed, int) and not isinstance(configured_seed, bool)):
+                raise ValueError(
+                    f"Fixed single-seed training (per_run_seed=false) requires an explicit integer "
+                    f"seed_everything (got {configured_seed!r}); pass --seed_everything=<int> or align config."
+                )
+            # Fixed deterministic single-seed training (PixelU-aligned): base_seed + rank across ranks.
+            self.run_seed = int(configured_seed)
+            seed_file = os.path.join(default_root_dir, "run_seed.txt")
+            logger.info(
+                f"Rank {rank_int} fixed deterministic training seed {self.run_seed} (source: seed_everything)"
+            )
+            if rank_int == 0 and not is_resume:
+                try:
+                    os.makedirs(default_root_dir, exist_ok=True)
+                    with open(seed_file, 'w') as f:
+                        f.write(str(self.run_seed))
+                except Exception as e:
+                    logger.warning(f"Failed to save run seed: {e}")
         else:
-            logger.info("per_run_seed disabled; skipping per-run seed generation/seeding")
+            logger.info("per_run_seed disabled; preserving configured seed_everything")
         
         trainer = super().instantiate_trainer(**kwargs)
         if trainer.is_global_zero:
             os.makedirs(default_root_dir, exist_ok=True)
-        # Apply seeding globally including dataloader workers
-        if enable_per_run_seed and self.run_seed is not None:
+        # Apply per-rank seeding globally including dataloader workers for fit (predict keeps official seed_everything).
+        if self.run_seed is not None and (enable_per_run_seed or self.subcommand == "fit"):
             self._apply_run_seed_to_datamodule()
             rank_seed = int(self.run_seed) + int(rank_int)
             pl.seed_everything(rank_seed, workers=True)
@@ -284,8 +306,28 @@ class ReWriteRootDirCli(LightningCLI):
         super().instantiate_classes()
     
     def fit(self, **kwargs) -> None:
+        from src.utils import reconcile_completed_checkpoint
+
         ckpt_path = getattr(self, 'auto_resume_ckpt_path', None) or self._get(self.config_init, "ckpt_path", default=None)
         self.trainer.fit(self.model, datamodule=self.datamodule, ckpt_path=ckpt_path)
+        preempted = any(getattr(cb, "preempted", False) for cb in getattr(self.trainer, "callbacks", ()))
+        # Reconcile train_complete.json even if Lightning 2.5 skipped on_train_end on a zero-step resume at max_steps.
+        if (
+            self.trainer.is_global_zero
+            and self.trainer.max_steps
+            and self.trainer.max_steps > 0
+            and self.trainer.default_root_dir
+        ):
+            reconcile_completed_checkpoint(self.trainer.default_root_dir, int(self.trainer.max_steps))
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier()
+        if preempted:
+            # Under torchrun, exiting non-zero converts graceful preemption into ChildFailedError (exit 1).
+            # CheckpointHook already published atomic `.preempted` on rank 0 before barrier; launch_c2i.sh
+            # observes `.preempted`, skips CFG search, and exits 143 cleanly. When run standalone (non-torchrun),
+            # exit 143 directly.
+            if not os.environ.get("TORCHELASTIC_RUN_ID"):
+                raise SystemExit(128 + signal.SIGTERM)
 
 if __name__ == "__main__":
     from tools.download import resolve_checkpoint

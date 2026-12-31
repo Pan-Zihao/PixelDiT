@@ -46,14 +46,16 @@ Standalone one-shot Nebula MDL controller for PixelDiT (no persistent worker nod
   ctl.sh sync-oss <TASK_ID|OUT|JOB_NAME>                  Pull OSS H200 run outputs down into local OUT
   ctl.sh sync-env-oss                                     Pack & upload portable pixeldit virtualenv tar to OSS for H200
   ctl.sh sync-assets-oss                                  Pack & upload offline DINOv2 hub repo + weights tar to OSS for H200
+  ctl.sh sync-eval-assets-oss                             Pack & upload offline InceptionV3 weights + ADM reference stats tar to OSS for H200
   ctl.sh resume-job [OPTS] <TASK_ID|OUT|JOB_NAME>         Losslessly resume a killed/preempted job from frozen snapshot & OSS run
   ctl.sh stop <TASK_ID|OUT|JOB_NAME>                      Stop ONLY registered pixeldit-* (522741) or rawgen-* (554774) jobs
 
-  ctl.sh launch-c2i         [OPTS] OUT c2i/configs/...yaml [extra main.py fit args ...]
-  ctl.sh launch-c2i-predict [OPTS] OUT c2i/configs/...yaml [extra main.py predict args ...]
-  ctl.sh launch-t2i         [OPTS] OUT t2i/configs/...yaml [extra train.py args ...]
-  ctl.sh launch-check       [OPTS] OUT
-  ctl.sh launch-job         [OPTS] OUT cluster/jobs/SCRIPT.sh [args ...]
+  ctl.sh launch-c2i            [OPTS] OUT c2i/configs/...yaml [extra launch_c2i.sh / main.py fit args ...]
+  ctl.sh launch-c2i-cfg-search [OPTS] OUT c2i/configs/...yaml --ckpt <path> [extra cfg_search args ...]
+  ctl.sh launch-c2i-predict    [OPTS] OUT c2i/configs/...yaml [extra main.py predict args ...]
+  ctl.sh launch-t2i            [OPTS] OUT t2i/configs/...yaml [extra train.py args ...]
+  ctl.sh launch-check          [OPTS] OUT
+  ctl.sh launch-job            [OPTS] OUT cluster/jobs/SCRIPT.sh [args ...]
 
 Common OPTS (before OUT):
   --queue <pailitao_aigc_l20z_subdomain|A800_AIGC_infer|A100_AIGC_infer|A100_AIGC_infer_1|content_aigc_new_h20_na61>
@@ -317,9 +319,47 @@ sync_assets_oss() {
     echo "Uploaded ${OSS_BASE}/assets/dinov2_vitb14.tar ($sz)"
 }
 
+sync_eval_assets_oss() {
+    load_oss_keys
+    local weights_file="$BASE/pretrained_models/weights-inception-2015-12-05-6726825d.pth"
+    local adm_dir="$BASE/pretrained_models/adm_eval"
+    local stats256="$adm_dir/adm_in256_stats.npz"
+    local virtual256="$adm_dir/VIRTUAL_imagenet256_labeled.npz"
+    [[ -f "$weights_file" ]] || invalid "Missing InceptionV3 weights at $weights_file"
+    if [[ ! -f "$stats256" ]]; then
+        [[ -f "$virtual256" ]] || invalid "Missing both $stats256 and $virtual256"
+        "$BASE/envs/pixeldit/bin/python" - "$virtual256" "$stats256" <<'PY'
+import sys, numpy as np
+with np.load(sys.argv[1]) as d:
+    np.savez(sys.argv[2], mu=d["mu"], sigma=d["sigma"])
+PY
+    fi
+
+    local tmp_tar="/dev/shm/pixeldit_eval_in256_$$.tar"
+    trap 'rm -f "$tmp_tar"' EXIT
+    local tar_inputs=("${weights_file#/}" "${stats256#/}")
+    local stats512=""
+    for cand in "$adm_dir/adm_in512_stats.npz" "$adm_dir/in512_stats.npz"; do
+        if [[ -f "$cand" ]]; then
+            stats512="$cand"
+            tar_inputs+=("${stats512#/}")
+            break
+        fi
+    done
+    echo "Packing offline InceptionV3 weights + ADM reference stats into $tmp_tar..."
+    tar -C / -cf "$tmp_tar" "${tar_inputs[@]}"
+    local sz
+    sz=$(du -h "$tmp_tar" | cut -f1)
+    echo "Uploading $tmp_tar ($sz) -> ${OSS_BASE}/assets/eval_in256.tar..."
+    oss_cli cp -f "$tmp_tar" "${OSS_BASE}/assets/eval_in256.tar" --parallel 16 --part-size 67108864 --bigfile-threshold 10737418240
+    rm -f "$tmp_tar"
+    trap - EXIT
+    echo "Uploaded ${OSS_BASE}/assets/eval_in256.tar ($sz)"
+}
+
 submit_oneshot() {
     local queue="$1" gpus="$2" job_name="$3" user_id="$4" dry_run="$5" body="$6" quota_mode="$7"
-    local resumed_from="${8:-}" resume_attempt="${9:-0}" oss_data="${10:-none}" oss_dinov2="${11:-0}"
+    local resumed_from="${8:-}" resume_attempt="${9:-0}" oss_data="${10:-none}" oss_dinov2="${11:-0}" oss_eval="${12:-0}" oss_stage_ckpt="${13:-}"
     local nodes=1
     local tpl project oss_run_prefix=""
     tpl=$(queue_template "$queue")
@@ -342,10 +382,13 @@ sys.exit(proc.returncode)
 PY
 
     if is_oss_queue "$queue"; then
-        local run_tag oss_snap
+        local run_tag oss_snap oss_has_stage_ckpt=0
         run_tag=$(basename -- "$out")
         oss_snap="${OSS_BASE}/snapshots/${run_tag}/code.tar"
         oss_run_prefix="${OSS_BASE}/runs/${run_tag}"
+        if [[ -n "$oss_stage_ckpt" ]]; then
+            oss_has_stage_ckpt=1
+        fi
         if [[ "$dry_run" != "1" ]]; then
             load_oss_keys
             if [[ -z "$resumed_from" ]] || ! oss_cli stat "$oss_snap" >/dev/null 2>&1; then
@@ -353,6 +396,41 @@ PY
                 tar -cf "$code_tar" -C "$out" _code GIT_COMMIT
                 oss_cli cp -f "$code_tar" "$oss_snap" >/dev/null
                 rm -f "$code_tar"
+            fi
+            if [[ "$oss_has_stage_ckpt" == "1" ]]; then
+                if [[ -z "$resumed_from" ]] || ! oss_cli stat "$oss_run_prefix/inputs/eval.ckpt._OSS_COMPLETE" >/dev/null 2>&1; then
+                    echo "Staging checkpoint $oss_stage_ckpt -> $oss_run_prefix/inputs/eval.ckpt ..."
+                    oss_cli cp -f "$oss_stage_ckpt" "$oss_run_prefix/inputs/eval.ckpt" --parallel 16 --part-size 67108864 --bigfile-threshold 10737418240 >/dev/null
+                    local ckpt_meta="/dev/shm/pixeldit_eval_ckpt_meta_$$.json"
+                    /usr/bin/python3 - "$oss_stage_ckpt" "$ckpt_meta" <<'PY'
+import hashlib, json, os, sys, time
+src, dst = sys.argv[1], sys.argv[2]
+size = os.path.getsize(src)
+chunk = 4 * 1024 * 1024
+h = hashlib.sha256()
+h.update(f"size:{size}:".encode("ascii"))
+with open(src, "rb") as f:
+    if size <= 2 * chunk:
+        h.update(f.read())
+    else:
+        h.update(f.read(chunk))
+        f.seek(size - chunk)
+        h.update(f.read(chunk))
+with open(dst, "w", encoding="utf-8") as out_f:
+    json.dump(
+        {
+            "uploaded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "checkpoint": "inputs/eval.ckpt",
+            "size": size,
+            "sha256_head_tail": h.hexdigest(),
+        },
+        out_f,
+    )
+    out_f.write("\n")
+PY
+                    oss_cli cp -f "$ckpt_meta" "$oss_run_prefix/inputs/eval.ckpt._OSS_COMPLETE" >/dev/null
+                    rm -f "$ckpt_meta"
+                fi
             fi
             cp -f "$OSSUTIL_BIN" "$pkg/ossutil"
             chmod 0755 "$pkg/ossutil"
@@ -403,12 +481,26 @@ PY
             printf '  rm -f /tmp/pixeldit_oss/env.tar\n'
             printf 'fi\n'
             printf 'PIXELDIT_OSS_DINOV2=%q\n' "$oss_dinov2"
+            printf 'PIXELDIT_OSS_EVAL=%q\n' "$oss_eval"
+            printf 'PIXELDIT_OSS_STAGE_CKPT=%q\n' "$oss_has_stage_ckpt"
             printf 'PIXELDIT_OSS_DATA=%q\n' "$oss_data"
             printf 'if [[ "$PIXELDIT_OSS_DINOV2" == "1" && ! -f /mnt/fast-backup/panzihao/pretrained_models/dinov2_vitb14_pretrain.pth ]]; then\n'
             printf '  echo "[$(date -u +%%FT%%TZ)] Pulling offline DINOv2 assets from OSS..." | tee -a "$JOB_LOG_FILE"\n'
             printf '  oss cp -f "$OSS_BASE/assets/dinov2_vitb14.tar" /tmp/pixeldit_oss/dinov2.tar --parallel 16 --part-size 67108864 >/dev/null\n'
             printf '  tar -xf /tmp/pixeldit_oss/dinov2.tar -C /\n'
             printf '  rm -f /tmp/pixeldit_oss/dinov2.tar\n'
+            printf 'fi\n'
+            printf 'if [[ "$PIXELDIT_OSS_EVAL" == "1" && ( ! -f /mnt/fast-backup/panzihao/pretrained_models/weights-inception-2015-12-05-6726825d.pth || ! -f /mnt/fast-backup/panzihao/pretrained_models/adm_eval/adm_in256_stats.npz ) ]]; then\n'
+            printf '  echo "[$(date -u +%%FT%%TZ)] Pulling offline InceptionV3 + ADM reference eval assets from OSS..." | tee -a "$JOB_LOG_FILE"\n'
+            printf '  oss cp -f "$OSS_BASE/assets/eval_in256.tar" /tmp/pixeldit_oss/eval_in256.tar --parallel 16 --part-size 67108864 >/dev/null\n'
+            printf '  tar -xf /tmp/pixeldit_oss/eval_in256.tar -C /\n'
+            printf '  rm -f /tmp/pixeldit_oss/eval_in256.tar\n'
+            printf 'fi\n'
+            printf 'if [[ "$PIXELDIT_OSS_STAGE_CKPT" == "1" ]]; then\n'
+            printf '  mkdir -p "$OUT/inputs"\n'
+            printf '  echo "[$(date -u +%%FT%%TZ)] Pulling staged eval checkpoint from OSS..." | tee -a "$JOB_LOG_FILE"\n'
+            printf '  oss cp -f "$OSS_RUN/inputs/eval.ckpt" "$OUT/inputs/eval.ckpt" --parallel 16 --part-size 67108864 --bigfile-threshold 10737418240 >/dev/null\n'
+            printf '  oss cp -f "$OSS_RUN/inputs/eval.ckpt._OSS_COMPLETE" "$OUT/inputs/eval.ckpt._OSS_COMPLETE" >/dev/null\n'
             printf 'fi\n'
             printf 'if [[ "$PIXELDIT_OSS_DATA" == "in256" ]]; then\n'
             printf '  DST_LINK=/mnt/fast-backup/panzihao/data/imagenet/irepa_memmap\n'
@@ -441,6 +533,80 @@ PY
             printf 'rm -f /tmp/pixeldit_oss/code.tar\n'
             printf 'chmod -R a-w "$OUT/_code" && chmod a-w "$OUT/GIT_COMMIT"\n'
             cat <<'OSS_PREFLIGHT'
+OSS_PY=/mnt/fast-backup/panzihao/envs/pixeldit/bin/python
+[[ -x "$OSS_PY" ]] || OSS_PY=/usr/bin/python3
+ckpt_digest_json() {
+  local ckpt_path="$1" rel="$2" sig="$3" dst="$4"
+  "$OSS_PY" - "$ckpt_path" "$rel" "$sig" "$dst" <<'PY'
+import hashlib, json, os, sys, time
+path, rel, sig, dst = sys.argv[1:]
+size = os.path.getsize(path)
+chunk = 4 * 1024 * 1024
+h = hashlib.sha256()
+h.update(f"size:{size}:".encode("ascii"))
+with open(path, "rb") as f:
+    if size <= 2 * chunk:
+        h.update(f.read())
+    else:
+        h.update(f.read(chunk))
+        f.seek(size - chunk)
+        h.update(f.read(chunk))
+tmp = f"{dst}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as out_f:
+    json.dump(
+        {
+            "uploaded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "checkpoint": rel,
+            "size": size,
+            "sha256_head_tail": h.hexdigest(),
+            "sig": sig,
+        },
+        out_f,
+    )
+    out_f.write("\n")
+    out_f.flush()
+    os.fsync(out_f.fileno())
+os.replace(tmp, dst)
+PY
+}
+verify_ckpt_manifest() {
+  local ckpt_path="$1" sentinel="${1}._OSS_COMPLETE"
+  [[ -f "$ckpt_path" && -f "$sentinel" ]] || return 1
+  "$OSS_PY" - "$ckpt_path" "$sentinel" <<'PY'
+import hashlib, json, os, sys
+path, sentinel = sys.argv[1], sys.argv[2]
+try:
+    meta = json.load(open(sentinel, encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+if not isinstance(meta, dict):
+    sys.exit(1)
+size = os.path.getsize(path)
+if "size" in meta and int(meta["size"]) != size:
+    sys.exit(1)
+expected_digest = meta.get("sha256_head_tail")
+if expected_digest:
+    chunk = 4 * 1024 * 1024
+    h = hashlib.sha256()
+    h.update(f"size:{size}:".encode("ascii"))
+    with open(path, "rb") as f:
+        if size <= 2 * chunk:
+            h.update(f.read())
+        else:
+            h.update(f.read(chunk))
+            f.seek(size - chunk)
+            h.update(f.read(chunk))
+    if h.hexdigest() != expected_digest:
+        sys.exit(1)
+sys.exit(0)
+PY
+}
+if [[ "$PIXELDIT_OSS_STAGE_CKPT" == "1" ]]; then
+  verify_ckpt_manifest "$OUT/inputs/eval.ckpt" || {
+    echo "[$(date -u +%FT%TZ)] ERROR: staged eval.ckpt failed _OSS_COMPLETE integrity verification" | tee -a "$JOB_LOG_FILE" >&2
+    exit 1
+  }
+fi
 oss_ls_rc=0
 oss_ls_out=$(oss ls "$OSS_RUN/outputs/run/" 2>&1) || oss_ls_rc=$?
 if (( oss_ls_rc != 0 )); then
@@ -454,21 +620,22 @@ if printf '%s\n' "$oss_ls_out" | grep -q "oss://"; then
     echo "[$(date -u +%FT%TZ)] ERROR: failed to restore prior OSS run outputs" | tee -a "$JOB_LOG_FILE" >&2
     exit 1
   }
-  # Quarantine any checkpoint file lacking its atomic _OSS_COMPLETE sidecar sentinel.
+  # Quarantine any checkpoint file missing or failing its _OSS_COMPLETE generation manifest (size + sha256).
   while IFS= read -r ckpt_file; do
     [[ -f "$ckpt_file" ]] || continue
-    if [[ ! -f "${ckpt_file}._OSS_COMPLETE" ]]; then
+    if ! verify_ckpt_manifest "$ckpt_file"; then
       mkdir -p "$OUT/run/_quarantine_incomplete"
       mv "$ckpt_file" "$OUT/run/_quarantine_incomplete/$(basename "$ckpt_file").$(date +%s)"
-      echo "[preflight] Quarantined incomplete checkpoint without _OSS_COMPLETE: $ckpt_file" | tee -a "$JOB_LOG_FILE"
+      rm -f "${ckpt_file}._OSS_COMPLETE"
+      echo "[preflight] Quarantined incomplete/mismatched checkpoint failing _OSS_COMPLETE verification: $ckpt_file" | tee -a "$JOB_LOG_FILE"
     else
       rel="${ckpt_file#"$OUT/"}"
-      sig=$(stat -c '%s:%Y' "$ckpt_file" 2>/dev/null || true)
+      sig=$(stat -c '%s:%Y:%i' "$ckpt_file" 2>/dev/null || true)
       if [[ -n "$sig" ]]; then
         printf '%s' "$sig" > "/tmp/pixeldit_oss/synced_$(printf '%s' "$rel" | tr '/' '_')"
       fi
     fi
-  done < <(find "$OUT/run" -maxdepth 4 -type f \( -name '*.ckpt' -o -name '*.pth' \) ! -path '*/_quarantine_incomplete/*')
+  done < <(find "$OUT/run" -maxdepth 4 -type f \( -name '*.ckpt' -o -name '*.pth' \) ! -name '.*' ! -name '*._oss_upload_tmp*' ! -path '*/_quarantine_incomplete/*')
 fi
 sync_one_ckpt_atomic() {
   local ckpt="$1"
@@ -478,21 +645,35 @@ sync_one_ckpt_atomic() {
   key=$(printf '%s' "$rel" | tr '/' '_')
   local marker="/tmp/pixeldit_oss/synced_${key}"
   local sig
-  sig=$(stat -c '%s:%Y' "$ckpt" 2>/dev/null || return 1)
+  sig=$(stat -c '%s:%Y:%i' "$ckpt" 2>/dev/null || return 1)
   if [[ -f "$marker" && "$(cat "$marker" 2>/dev/null || true)" == "$sig" ]]; then
     return 0
   fi
-  oss cp -f "$ckpt" "$OSS_RUN/outputs/$rel" --parallel 8 --part-size 67108864 --bigfile-threshold 10737418240 >/dev/null 2>&1 || return 1
-  printf '{"uploaded_at":"%s","checkpoint":"%s","sig":"%s"}\n' "$(date -u +%FT%TZ)" "$rel" "$sig" > "${ckpt}._OSS_COMPLETE"
+  # Pin exact inode with a PID-unique same-dir hardlink so concurrent os.replace / final_upload cannot tear multipart upload.
+  local snap="${ckpt}._oss_upload_tmp.$$"
+  rm -f "$snap"
+  ln -f "$ckpt" "$snap" 2>/dev/null || return 1
+  local snap_sig
+  snap_sig=$(stat -c '%s:%Y:%i' "$snap" 2>/dev/null || { rm -f "$snap"; return 1; })
+  if ! oss cp -f "$snap" "$OSS_RUN/outputs/$rel" --parallel 8 --part-size 67108864 --bigfile-threshold 10737418240 >/dev/null 2>&1; then
+    rm -f "$snap"
+    return 1
+  fi
+  if ! ckpt_digest_json "$snap" "$rel" "$snap_sig" "${ckpt}._OSS_COMPLETE"; then
+    rm -f "$snap"
+    return 1
+  fi
+  rm -f "$snap"
   oss cp -f "${ckpt}._OSS_COMPLETE" "$OSS_RUN/outputs/${rel}._OSS_COMPLETE" >/dev/null 2>&1 || return 1
-  printf '%s' "$sig" > "$marker"
+  printf '%s' "$snap_sig" > "$marker"
   return 0
 }
 sync_outputs_once() {
   local blocking="${1:-}"
   (
+    local sync_rc=0
     if [[ "$blocking" == "--blocking" ]]; then
-      if ! flock -w 15 9; then
+      if ! flock -w 60 9; then
         echo "[sync] ERROR: blocking sync timed out waiting for lock" >&2
         exit 1
       fi
@@ -510,11 +691,16 @@ sync_outputs_once() {
         [[ -f "$meta_f" ]] || continue
         rel="${meta_f#"$OUT/"}"
         oss cp -f -u "$meta_f" "$OSS_RUN/outputs/$rel" >/dev/null 2>&1 || true
-      done < <(find "$OUT/run" -maxdepth 4 -type f \( -name '*.yaml' -o -name '*.json' -o -name '*.jsonl' -o -name 'run_seed.txt' \) ! -path '*/_quarantine_incomplete/*')
+      done < <(find "$OUT/run" -maxdepth 4 -type f \( -name '*.yaml' -o -name '*.json' -o -name '*.jsonl' -o -name 'run_seed.txt' -o -name '*.log' -o -name 'summary.txt' \) ! -name '.*' ! -name '*._oss_upload_tmp*' ! -path '*/_quarantine_incomplete/*')
       while IFS= read -r ckpt_f; do
         [[ -f "$ckpt_f" ]] || continue
-        sync_one_ckpt_atomic "$ckpt_f" || true
-      done < <(find "$OUT/run" -maxdepth 4 -type f \( -name '*.ckpt' -o -name '*.pth' \) ! -path '*/_quarantine_incomplete/*')
+        if ! sync_one_ckpt_atomic "$ckpt_f"; then
+          sync_rc=1
+        fi
+      done < <(find "$OUT/run" -maxdepth 4 -type f \( -name '*.ckpt' -o -name '*.pth' \) ! -name '.*' ! -name '*._oss_upload_tmp*' ! -path '*/_quarantine_incomplete/*')
+    fi
+    if [[ "$blocking" == "--blocking" ]]; then
+      exit "$sync_rc"
     fi
   ) 9>/tmp/pixeldit_oss/sync.lock
 }
@@ -533,23 +719,29 @@ final_upload() {
   local rc=$1 f ckpt_f
   kill "$SYNC_PID" 2>/dev/null || true
   wait "$SYNC_PID" 2>/dev/null || true
-  if [[ -d "$OUT/run" ]]; then
-    while IFS= read -r ckpt_f; do
-      [[ -f "$ckpt_f" ]] || continue
-      sync_one_ckpt_atomic "$ckpt_f" || (( rc != 0 )) || rc=1
-    done < <(find "$OUT/run" -maxdepth 4 -type f \( -name '*.ckpt' -o -name '*.pth' \) ! -path '*/_quarantine_incomplete/*')
-    upload_with_retries -r -u "$OUT/run/" "$OSS_RUN/outputs/run/" \
-      --exclude '*.ckpt' --exclude '*.pth' --exclude '*._OSS_COMPLETE' \
-      --jobs 32 --parallel 16 --part-size 67108864 --bigfile-threshold 10737418240 || (( rc != 0 )) || rc=1
-  fi
-  for f in job.log node_info.txt; do
-    [[ -f "$OUT/$f" ]] || continue
-    upload_with_retries "$OUT/$f" "$OSS_RUN/outputs/$f" || (( rc != 0 )) || rc=1
-  done
-  for f in "$OUT"/*.json; do
-    [[ -f "$f" ]] || continue
-    upload_with_retries "$f" "$OSS_RUN/outputs/$(basename "$f")" || (( rc != 0 )) || rc=1
-  done
+  # Acquire the exact same sync.lock to serialize cleanly against any in-flight background upload subprocess.
+  (
+    flock -w 120 9 || { echo "[final_upload] ERROR: timed out waiting for sync.lock" >&2; exit 1; }
+    local pub_rc=0
+    if [[ -d "$OUT/run" ]]; then
+      while IFS= read -r ckpt_f; do
+        [[ -f "$ckpt_f" ]] || continue
+        sync_one_ckpt_atomic "$ckpt_f" || pub_rc=1
+      done < <(find "$OUT/run" -maxdepth 4 -type f \( -name '*.ckpt' -o -name '*.pth' \) ! -name '.*' ! -name '*._oss_upload_tmp*' ! -path '*/_quarantine_incomplete/*')
+      upload_with_retries -r -u "$OUT/run/" "$OSS_RUN/outputs/run/" \
+        --exclude '*.ckpt' --exclude '*.pth' --exclude '*._OSS_COMPLETE' --exclude '*._oss_upload_tmp*' --exclude '*.tmp.*' \
+        --jobs 32 --parallel 16 --part-size 67108864 --bigfile-threshold 10737418240 || pub_rc=1
+    fi
+    for f in job.log node_info.txt; do
+      [[ -f "$OUT/$f" ]] || continue
+      upload_with_retries "$OUT/$f" "$OSS_RUN/outputs/$f" || pub_rc=1
+    done
+    for f in "$OUT"/*.json; do
+      [[ -f "$f" ]] || continue
+      upload_with_retries "$f" "$OSS_RUN/outputs/$(basename "$f")" || pub_rc=1
+    done
+    exit "$pub_rc"
+  ) 9>/tmp/pixeldit_oss/sync.lock || (( rc != 0 )) || rc=1
   for f in exit_code.rank0 exit_code; do
     if ! printf '%d\n' "$rc" > "$OUT/$f" || ! upload_with_retries "$OUT/$f" "$OSS_RUN/outputs/$f"; then
       (( rc != 0 )) || rc=1
@@ -559,18 +751,21 @@ final_upload() {
   return "$rc"
 }
 handle_preempt() {
-  echo "[$(date -u +%FT%TZ)] Received SIGTERM/SIGINT; forwarding signal and flushing durable checkpoints & logs to OSS..." >> "$JOB_LOG_FILE"
+  echo "[$(date -u +%FT%TZ)] Received SIGTERM/SIGINT; forwarding signal to payload hierarchy and awaiting graceful atomic checkpoint flush..." >> "$JOB_LOG_FILE"
   if [[ -n "${CHILD_PID:-}" ]]; then
-    pkill -TERM -P "$CHILD_PID" 2>/dev/null || true
     kill -TERM "$CHILD_PID" 2>/dev/null || true
-    for _w in 1 2 3 4 5; do
-      kill -0 "$CHILD_PID" 2>/dev/null || break
+    for _w in $(seq 1 25); do
+      if ! kill -0 "$CHILD_PID" 2>/dev/null && ! pgrep -P "$CHILD_PID" >/dev/null 2>&1; then
+        break
+      fi
       sleep 1
     done
   fi
   kill "$SYNC_PID" 2>/dev/null || true
   wait "$SYNC_PID" 2>/dev/null || true
-  sync_outputs_once --blocking || true
+  if ! sync_outputs_once --blocking; then
+    echo "[$(date -u +%FT%TZ)] WARNING: blocking preemption OSS checkpoint sync reported an error" >> "$JOB_LOG_FILE"
+  fi
   exit 143
 }
 OSS_PREFLIGHT
@@ -691,10 +886,10 @@ PY
         invalid "ERROR: Nebula accepted $job_name but task_id is ambiguous or invalid. Reconcile $pkg/submit.log immediately."
     logview="https://nebula2.alibaba-inc.com/log/logview/xdl/view?task_id=$tid"
 
-    /usr/bin/python3 - "$pkg/submission.json" "$REGISTRY" "$job_name" "$queue" "$nodes" "$gpus" "$project" "$user_id" "$tid" "$logview" "$commit" "$out" "$quota_mode" "$oss_run_prefix" "$resumed_from" "$resume_attempt" "$oss_data" "$oss_dinov2" <<'PY'
+    /usr/bin/python3 - "$pkg/submission.json" "$REGISTRY" "$job_name" "$queue" "$nodes" "$gpus" "$project" "$user_id" "$tid" "$logview" "$commit" "$out" "$quota_mode" "$oss_run_prefix" "$resumed_from" "$resume_attempt" "$oss_data" "$oss_dinov2" "$oss_eval" "$oss_stage_ckpt" <<'PY'
 import json, os, sys, time
 (sub_path, reg_path, jn, q, nodes, gpus, proj, uid, tid, lv,
- commit, out, quota_mode, oss_prefix, resumed_from, resume_attempt, oss_data, oss_dinov2) = sys.argv[1:]
+ commit, out, quota_mode, oss_prefix, resumed_from, resume_attempt, oss_data, oss_dinov2, oss_eval, oss_stage_ckpt) = sys.argv[1:]
 os.makedirs(os.path.dirname(reg_path), exist_ok=True)
 rec = {
     "job_name": jn,
@@ -712,6 +907,8 @@ rec = {
     "quota_mode": quota_mode,
     "oss_data": oss_data,
     "oss_dinov2": int(oss_dinov2),
+    "oss_eval": int(oss_eval),
+    "oss_stage_ckpt": oss_stage_ckpt,
     "submitted_at": time.strftime("%Y-%m-%d %H:%M:%S"),
 }
 if oss_prefix:
@@ -745,14 +942,15 @@ validate_optional_paths() {
             continue
         fi
         case "$arg" in
-            --ckpt_path|--load_from|--resume_from|--data.train_dataset.init_args.data_dir)
+            --ckpt|--ckpt_path|--load_from|--resume_from|--data.train_dataset.init_args.data_dir|--eval-stats|--ref-stats|--eval-weights|--inception-weights)
                 expect_path="$arg"
                 ;;
-            --ckpt_path=*|--load_from=*|--resume_from=*|--data.train_dataset.init_args.data_dir=*)
+            --ckpt=*|--ckpt_path=*|--load_from=*|--resume_from=*|--data.train_dataset.init_args.data_dir=*|--eval-stats=*|--ref-stats=*|--eval-weights=*|--inception-weights=*)
                 val="${arg#*=}"
-                if [[ "$val" == /* ]]; then
-                    job_input "$val" >/dev/null
-                fi
+                job_input "$val" >/dev/null
+                ;;
+            --search-out|--search-out=*)
+                invalid "--search-out is reserved under OUT/run by launch_c2i.sh"
                 ;;
         esac
     done
@@ -817,10 +1015,10 @@ launch_job() {
     fi
     validate_job_name "$job_name" "$user_id"
 
-    local body="" extra="" arg="" cfg=""
+    local body="" extra="" arg="" cfg="" oss_stage_ckpt=""
     case "$job" in
-        c2i|c2i-predict)
-            (( $# >= 1 )) || invalid "Expected OUT c2i/configs/...yaml [extra main.py args ...]"
+        c2i|c2i-predict|c2i-cfg-search)
+            (( $# >= 1 )) || invalid "Expected OUT c2i/configs/...yaml [extra launch_c2i.sh args ...]"
             cfg="$1"; shift
             repo_rel_file "$cfg" '^c2i/configs/[A-Za-z0-9_./-]+\.yaml$'
             for arg in "$@"; do
@@ -831,8 +1029,62 @@ launch_job() {
             done
             validate_optional_paths "$@"
             local subcmd="fit"
-            [[ "$job" == "c2i-predict" ]] && subcmd="predict"
-            printf -v extra ' %q' "$subcmd" "$cfg" "$@"
+            local rewritten_args=()
+            if [[ "$job" == "c2i-predict" ]]; then
+                subcmd="predict"
+                rewritten_args=("$@")
+            elif [[ "$job" == "c2i-cfg-search" ]]; then
+                subcmd="cfg-search"
+                local expect_ckpt=0 val=""
+                for arg in "$@"; do
+                    if (( expect_ckpt )); then
+                        val=$(job_input "$arg")
+                        if is_oss_queue "$queue"; then
+                            oss_stage_ckpt="$val"
+                            rewritten_args+=("\$OUT/inputs/eval.ckpt")
+                        else
+                            rewritten_args+=("$val")
+                        fi
+                        expect_ckpt=0
+                        continue
+                    fi
+                    case "$arg" in
+                        --ckpt|--ckpt_path)
+                            expect_ckpt=1
+                            rewritten_args+=("--ckpt")
+                            ;;
+                        --ckpt=*|--ckpt_path=*)
+                            val=$(job_input "${arg#*=}")
+                            if is_oss_queue "$queue"; then
+                                oss_stage_ckpt="$val"
+                                rewritten_args+=("--ckpt=\$OUT/inputs/eval.ckpt")
+                            else
+                                rewritten_args+=("--ckpt=$val")
+                            fi
+                            ;;
+                        *)
+                            rewritten_args+=("$arg")
+                            ;;
+                    esac
+                done
+                if is_oss_queue "$queue"; then
+                    [[ -n "$oss_stage_ckpt" ]] || invalid "launch-c2i-cfg-search on OSS queue requires --ckpt <local_ckpt_path>"
+                fi
+            else
+                rewritten_args=("$@")
+            fi
+            if [[ "$job" == "c2i-cfg-search" ]] && is_oss_queue "$queue"; then
+                local out_real
+                out_real=$(realpath -m -- "$output")
+                local final_args=()
+                for arg in ${rewritten_args[@]+"${rewritten_args[@]}"}; do
+                    arg="${arg//\$OUT/$out_real}"
+                    final_args+=("$arg")
+                done
+                printf -v extra ' %q' "$subcmd" "$cfg" ${final_args[@]+"${final_args[@]}"}
+            else
+                printf -v extra ' %q' "$subcmd" "$cfg" ${rewritten_args[@]+"${rewritten_args[@]}"}
+            fi
             body="exec bash cluster/jobs/launch_c2i.sh${extra}"
             ;;
         t2i)
@@ -886,9 +1138,10 @@ launch_job() {
     fi
 
     snapshot "$output"
-    local oss_dinov2=0
+    local oss_dinov2=0 oss_eval=0
     case "$job" in
         c2i)
+            oss_eval=1
             if grep -Eq '^[^#]*(DINOv2|REPATrainer)' "$code/$cfg"; then
                 oss_dinov2=1
             fi
@@ -896,8 +1149,13 @@ launch_job() {
                 if [[ "$cfg" == *512* ]]; then oss_data="in512"; else oss_data="in256"; fi
             fi
             ;;
+        c2i-cfg-search|c2i-predict)
+            oss_eval=1
+            [[ "$oss_data" == "auto" ]] && oss_data="none"
+            ;;
         check)
             oss_dinov2=1
+            oss_eval=1
             [[ "$oss_data" == "auto" ]] && oss_data="none"
             ;;
         *)
@@ -911,7 +1169,7 @@ launch_job() {
             ;;
     esac
 
-    submit_oneshot "$queue" "$gpus" "$job_name" "$user_id" "$dry_run" "$body" "$quota_mode" "" 0 "$oss_data" "$oss_dinov2"
+    submit_oneshot "$queue" "$gpus" "$job_name" "$user_id" "$dry_run" "$body" "$quota_mode" "" 0 "$oss_data" "$oss_dinov2" "$oss_eval" "$oss_stage_ckpt"
 }
 
 resume_job() {
@@ -946,12 +1204,14 @@ fields = {
     "prev_attempt": str(int(rec.get("resume_attempt", 0))),
     "oss_data": str(rec.get("oss_data", "none")),
     "oss_dinov2": str(int(rec.get("oss_dinov2", 0))),
+    "oss_eval": str(int(rec.get("oss_eval", 0))),
+    "oss_stage_ckpt": str(rec.get("oss_stage_ckpt", "")),
 }
 for k, v in fields.items():
     print("{}={}".format(k, shlex.quote(v)))
 PY
     )
-    local prev_tid="" prev_job_name="" queue="" gpus="" user_id="" prev_attempt=0 oss_data="none" oss_dinov2=0
+    local prev_tid="" prev_job_name="" queue="" gpus="" user_id="" prev_attempt=0 oss_data="none" oss_dinov2=0 oss_eval=0 oss_stage_ckpt=""
     eval "$parsed"
 
     [[ -n "$prev_tid" && -n "$queue" && -n "$out" && -n "$commit" ]] ||
@@ -1024,7 +1284,7 @@ PY
         rm -f "$out/exit_code" "$out/exit_code.rank0"
     fi
 
-    submit_oneshot "$queue" "$gpus" "$job_name" "$user_id" "$dry_run" "$body" "$quota_mode" "$prev_tid" "$next_attempt" "$oss_data" "$oss_dinov2"
+    submit_oneshot "$queue" "$gpus" "$job_name" "$user_id" "$dry_run" "$body" "$quota_mode" "$prev_tid" "$next_attempt" "$oss_data" "$oss_dinov2" "$oss_eval" "$oss_stage_ckpt"
 }
 
 cmd=${1:-help}
@@ -1072,7 +1332,11 @@ case "$cmd" in
         (( $# == 0 )) || invalid "Usage: ctl.sh sync-assets-oss"
         sync_assets_oss
         ;;
-    launch-c2i|launch-c2i-predict|launch-t2i|launch-check|launch-job)
+    sync-eval-assets-oss)
+        (( $# == 0 )) || invalid "Usage: ctl.sh sync-eval-assets-oss"
+        sync_eval_assets_oss
+        ;;
+    launch-c2i|launch-c2i-cfg-search|launch-c2i-predict|launch-t2i|launch-check|launch-job)
         launch_job "${cmd#launch-}" "$@"
         ;;
     resume-job)

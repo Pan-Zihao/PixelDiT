@@ -1,14 +1,16 @@
 # Modified from https://github.com/MCG-NJU/PixNerd
 
+import hashlib
 import json
 import logging
 import os
+import signal
 import time
 import warnings
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
@@ -19,6 +21,7 @@ import psutil
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from lightning.fabric.plugins.io.torch_io import TorchCheckpointIO
 from lightning.pytorch import Callback, LightningModule, Trainer
 from lightning.pytorch.callbacks.model_checkpoint import ModelCheckpoint
 from lightning.pytorch.utilities.types import STEP_OUTPUT
@@ -115,13 +118,221 @@ class SimpleEMA(Callback):
         self.every_n_steps = state_dict["every_n_steps"]
 
 
+def atomic_torch_save(obj: Any, path: str | Path) -> None:
+    """Crash-atomic torch.save via temp file + flush + fsync + os.replace (no BytesIO RAM spike)."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "wb") as f:
+            torch.save(obj, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+        try:
+            dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(payload: Dict[str, Any], path: str | Path) -> None:
+    """Crash-atomic JSON write via temp file + flush + fsync + os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+        try:
+            dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+_REQUIRED_FULL_CKPT_KEYS = frozenset(
+    {
+        "global_step",
+        "state_dict",
+        "loops",
+        "optimizer_states",
+        "lr_schedulers",
+        "pytorch-lightning_version",
+    }
+)
+
+
+def inspect_full_training_checkpoint(ckpt_path: str | Path) -> Optional[int]:
+    """Return global_step if ckpt_path is a valid full Lightning training checkpoint, else None."""
+    path = Path(ckpt_path)
+    if not path.is_file():
+        return None
+    try:
+        try:
+            ckpt = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        except RuntimeError:
+            ckpt = torch.load(path, map_location="cpu", weights_only=False)
+        if not isinstance(ckpt, dict):
+            return None
+        if _REQUIRED_FULL_CKPT_KEYS.difference(ckpt.keys()):
+            return None
+        step = ckpt["global_step"]
+        if type(step) is not int or step < 0:
+            return None
+        opt_states = ckpt["optimizer_states"]
+        if not isinstance(opt_states, list) or len(opt_states) == 0:
+            return None
+        return step
+    except Exception:
+        return None
+
+
+def reconcile_completed_checkpoint(exp_dir: str | Path, target_max_steps: int) -> Optional[Path]:
+    """Return verified completed checkpoint path, reconciling train_complete.json if crashed in between.
+
+    Closes the crash window where atomic `last.ckpt` reached `max_steps` right before
+    `train_complete.json` was published (including when Lightning 2.5 skips `on_train_end`
+    on a zero-step resume at `max_steps`).
+    """
+    root = Path(exp_dir)
+    if not root.is_dir():
+        return None
+    marker_path = root / CheckpointHook.COMPLETION_MARKER_NAME
+    if marker_path.is_file():
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except Exception:
+            marker = None
+        if isinstance(marker, dict) and marker.get("completed") is True:
+            ckpt_name = str(marker.get("checkpoint", "last.ckpt"))
+            # Prevent path traversal in marker metadata.
+            if Path(ckpt_name).name == ckpt_name:
+                ckpt_path = root / ckpt_name
+                step = inspect_full_training_checkpoint(ckpt_path)
+                marker_max = int(marker.get("max_steps", 0) or 0)
+                need = int(target_max_steps) if int(target_max_steps) > 0 else marker_max
+                if step is not None and (need <= 0 or step >= need):
+                    return ckpt_path
+
+    # Reconcile a valid completed last.ckpt even when train_complete.json was not written yet.
+    if int(target_max_steps) > 0:
+        last_ckpt = root / "last.ckpt"
+        step = inspect_full_training_checkpoint(last_ckpt)
+        if step is not None and step >= int(target_max_steps):
+            marker = {
+                "completed": True,
+                "global_step": int(step),
+                "max_steps": int(target_max_steps),
+                "checkpoint": last_ckpt.name,
+                "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "reconciled": True,
+            }
+            atomic_write_json(marker, marker_path)
+            return last_ckpt
+    return None
+
+
+class AtomicCheckpointIO(TorchCheckpointIO):
+    """TorchCheckpointIO that publishes checkpoints atomically without in-memory BytesIO duplication."""
+
+    def save_checkpoint(self, checkpoint: Dict[str, Any], path: Any, storage_options: Optional[Any] = None) -> None:
+        if storage_options is not None:
+            raise TypeError(
+                f"`Trainer.save_checkpoint(..., storage_options=...)` is not supported for `{self.__class__.__name__}`."
+            )
+        atomic_torch_save(checkpoint, path)
+
+
 class CheckpointHook(ModelCheckpoint):
-    """Save checkpoint with only the incremental part of the model."""
+    """Crash-atomic resume checkpointing with graceful SIGTERM preemption flush and completion marker."""
+
+    COMPLETION_MARKER_NAME = "train_complete.json"
+    PREEMPT_SENTINEL_NAME = ".preempted"
+
+    def __init__(
+        self,
+        *args: Any,
+        preempt_check_interval: int = 10,
+        write_completion_marker: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.preempt_check_interval = int(preempt_check_interval)
+        self.write_completion_marker = bool(write_completion_marker)
+        self.preempted: bool = False
+        self._stop_requested: bool = False
+        self._prev_sigterm: Any = None
+        self._sigterm_installed: bool = False
+
+    def _on_sigterm(self, signum: int, frame: Any) -> None:
+        # Never call CUDA, NCCL, or disk I/O inside a signal handler.
+        self._stop_requested = True
+
+    def _install_sigterm_handler(self) -> None:
+        if not self._sigterm_installed:
+            self._prev_sigterm = signal.signal(signal.SIGTERM, self._on_sigterm)
+            self._sigterm_installed = True
+
+    def _restore_sigterm_handler(self) -> None:
+        if self._sigterm_installed:
+            signal.signal(signal.SIGTERM, self._prev_sigterm)
+            self._prev_sigterm = None
+            self._sigterm_installed = False
+
+    def _preempt_requested_global(self, pl_module: LightningModule) -> bool:
+        if not dist.is_initialized():
+            return self._stop_requested
+        device = pl_module.device if dist.get_backend() == "nccl" else torch.device("cpu")
+        flag = torch.tensor(int(self._stop_requested), device=device, dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        return bool(flag.item())
 
     def setup(self, trainer: Trainer, pl_module: LightningModule, stage: str) -> None:
         self.dirpath = trainer.default_root_dir
         self.exception_ckpt_path = os.path.join(self.dirpath, "on_exception.pt")
         pl_module.strict_loading = False
+        if type(getattr(trainer.strategy, "checkpoint_io", None)) is TorchCheckpointIO:
+            trainer.strategy.checkpoint_io = AtomicCheckpointIO()
+        if stage == "fit" and trainer.is_global_zero and self.dirpath:
+            root = Path(self.dirpath)
+            if root.is_dir():
+                for stale in root.glob(".*.tmp.*"):
+                    stale.unlink(missing_ok=True)
+                (root / self.PREEMPT_SENTINEL_NAME).unlink(missing_ok=True)
+
+    def on_train_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        super().on_train_start(trainer, pl_module)
+        self.preempted = False
+        self._stop_requested = False
+        if trainer.is_global_zero and self.dirpath:
+            (Path(self.dirpath) / self.PREEMPT_SENTINEL_NAME).unlink(missing_ok=True)
+        self._install_sigterm_handler()
+
+    def on_exception(self, trainer: Trainer, pl_module: LightningModule, exception: BaseException) -> None:
+        self._restore_sigterm_handler()
 
     def on_save_checkpoint(
         self,
@@ -134,6 +345,15 @@ class CheckpointHook(ModelCheckpoint):
             if key == SimpleEMA.__qualname__
         }
 
+    def _save_final_or_resume_checkpoint(self, trainer: Trainer, *, include_topk: bool) -> None:
+        if self._last_global_step_saved == trainer.global_step:
+            return
+        monitor_candidates = self._monitor_candidates(trainer)
+        if include_topk:
+            self._save_topk_checkpoint(trainer, monitor_candidates)
+        self._save_last_checkpoint(trainer, monitor_candidates)
+        self._last_global_step_saved = trainer.global_step
+
     def on_train_batch_end(
         self,
         trainer: Trainer,
@@ -143,17 +363,74 @@ class CheckpointHook(ModelCheckpoint):
         batch_idx: int,
     ) -> None:
         super().on_train_batch_end(trainer, pl_module, outputs, batch, batch_idx)
-        # Ensure max_steps runs (e.g., 400,320 with every_n_train_steps=10,000) never lose final steps.
-        if (
+        reached_max_steps = (
             trainer.max_steps is not None
             and trainer.max_steps > 0
             and trainer.global_step >= trainer.max_steps
-            and self._last_global_step_saved != trainer.global_step
-        ):
-            monitor_candidates = self._monitor_candidates(trainer)
-            self._save_topk_checkpoint(trainer, monitor_candidates)
-            self._save_last_checkpoint(trainer, monitor_candidates)
-            self._last_global_step_saved = trainer.global_step
+        )
+        # Ensure max_steps runs (e.g., 400,320 with every_n_train_steps=15,000) never lose final steps.
+        if reached_max_steps:
+            self._save_final_or_resume_checkpoint(trainer, include_topk=True)
+
+        should_check_preempt = reached_max_steps or (
+            self.preempt_check_interval > 0
+            and trainer.global_step > 0
+            and trainer.global_step % self.preempt_check_interval == 0
+        )
+        if should_check_preempt and self._preempt_requested_global(pl_module):
+            self.preempted = True
+            if not reached_max_steps:
+                rank_zero_info(
+                    f"[preempt] SIGTERM detected at global_step={trainer.global_step}; "
+                    "flushing crash-atomic resume checkpoint and stopping cleanly."
+                )
+                self._save_final_or_resume_checkpoint(trainer, include_topk=False)
+            trainer.should_stop = True
+
+    def on_train_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        try:
+            if not self.preempted and self._preempt_requested_global(pl_module):
+                self.preempted = True
+            reached_max_steps = (
+                trainer.max_steps is not None
+                and trainer.max_steps > 0
+                and trainer.global_step >= trainer.max_steps
+            )
+            if self.write_completion_marker and reached_max_steps and self.dirpath:
+                if self._last_global_step_saved != trainer.global_step:
+                    self._save_final_or_resume_checkpoint(trainer, include_topk=True)
+                if dist.is_initialized():
+                    dist.barrier()
+                if trainer.is_global_zero:
+                    ckpt_path = Path(self.last_model_path) if self.last_model_path else (Path(self.dirpath) / "last.ckpt")
+                    if ckpt_path.is_file():
+                        marker = {
+                            "completed": True,
+                            "global_step": int(trainer.global_step),
+                            "max_steps": int(trainer.max_steps),
+                            "checkpoint": ckpt_path.name,
+                            "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        }
+                        atomic_write_json(marker, Path(self.dirpath) / self.COMPLETION_MARKER_NAME)
+                if dist.is_initialized():
+                    dist.barrier()
+            if self.preempted and self.dirpath:
+                if dist.is_initialized():
+                    dist.barrier()
+                if trainer.is_global_zero:
+                    atomic_write_json(
+                        {
+                            "preempted": True,
+                            "global_step": int(trainer.global_step),
+                            "reason": "SIGTERM",
+                            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        Path(self.dirpath) / self.PREEMPT_SENTINEL_NAME,
+                    )
+                if dist.is_initialized():
+                    dist.barrier()
+        finally:
+            self._restore_sigterm_handler()
 
 
 class SaveImagesHook(Callback):

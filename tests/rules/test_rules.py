@@ -109,6 +109,19 @@ def test_pixeldit_scientific_invariants():
         "pit_adaln_post_modulation",
         "FlowDPMSolverSampler",
         "adm_eval",
+        "limit_val_batches: 0",
+        "tools/cfg_search.py",
+        "tools/eval_cfg_search.py",
+        "adm_in256_stats.npz",
+        "Best CFG FID",
+        "skip `CFG=1.0`",
+        "Strict Single-Seed Policy (`seed=5000`",
+        "Do NOT run multi-seed",
+        "save_top_k: 0",
+        "enable_version_counter: false",
+        "AtomicCheckpointIO",
+        "train_complete.json",
+        "eval_in256.tar",
     ):
         assert required in text, f"Missing PixelDiT scientific invariant: {required}"
 

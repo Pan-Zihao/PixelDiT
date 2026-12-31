@@ -1,5 +1,5 @@
 seed_everything: 5000
-per_run_seed: true
+per_run_seed: false
 tags:
   exp: &exp pixeldit_c2i_fm_bs256
 torch_hub_dir: null
@@ -26,7 +26,8 @@ trainer:
       name: *exp
   num_sanity_val_steps: 0
   max_steps: 400320
-  val_check_interval: 100000
+  limit_val_batches: 0
+  val_check_interval: null
   check_val_every_n_epoch: null
   log_every_n_steps: 50
   deterministic: null
@@ -35,9 +36,12 @@ trainer:
   callbacks:
     - class_path: src.utils.CheckpointHook
       init_args:
-        every_n_train_steps: 50000
-        save_top_k: -1
+        every_n_train_steps: 15000
+        save_top_k: 0
         save_last: true
+        enable_version_counter: false
+        preempt_check_interval: 10
+        write_completion_marker: true
     - class_path: src.utils.SaveImagesHook
       init_args:
         save_dir: val_256_xl

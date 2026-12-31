@@ -851,8 +851,9 @@ def test_snapshot_launcher_defaults(tmp_path, mode, extra):
         pixeldit_torchrun() { printf '%s\n' "$PWD" "$PYTHONPATH" "$@"; }
         source "$PIXELDIT_ROOT/cluster/jobs/launch_c2i.sh"
     """
+    launcher_extra = (["--no-cfg-search", *extra] if mode == "fit" else list(extra))
     res = subprocess.run(
-        ["bash", "-c", command, "launcher", mode, str(CONFIG.relative_to(ROOT)), *extra],
+        ["bash", "-c", command, "launcher", mode, str(CONFIG.relative_to(ROOT)), *launcher_extra],
         cwd=tmp_path,
         env=env,
         check=True,

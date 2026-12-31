@@ -318,13 +318,46 @@ def test_dirty_worktree_rejected_and_clean_dry_run_h200_snapshot(tmp_path):
     run_sh = (out / "_nebula" / "run.sh").read_text(encoding="utf-8")
     assert "pixeldit_env.tar" in run_sh
     assert "dinov2_vitb14.tar" in run_sh
+    assert "eval_in256.tar" in run_sh
+    assert "PIXELDIT_OSS_EVAL=1" in run_sh
     assert "pmfm_memmap256" in run_sh
     assert "PIXELDIT_OSS_DATA=in256" in run_sh
     assert "_OSS_COMPLETE" in run_sh
+    assert "_oss_upload_tmp.$$" in run_sh
+    assert "verify_ckpt_manifest" in run_sh
+    assert "sha256_head_tail" in run_sh
+    assert "flock -w 120 9" in run_sh
+    assert "stat -c '%s:%Y:%i'" in run_sh
+    assert "summary.txt" in run_sh
     assert "handle_preempt" in run_sh
     assert "chmod -R a-w" in run_sh
     assert "pixeldit_require_snapshot" in run_sh
     assert _run(["bash", "-n", str(out / "_nebula" / "run.sh")]).returncode == 0
+
+    # Also verify standalone launch-c2i-cfg-search dry-run packaging + OSS checkpoint staging
+    fake_ckpt = outputs / "prev_run" / "last.ckpt"
+    fake_ckpt.parent.mkdir(parents=True)
+    fake_ckpt.write_bytes(b"ckpt")
+    out_cfg = outputs / "h200_dry_cfg_search"
+    r_cfg = _run(
+        [
+            "bash", str(ctl), "launch-c2i-cfg-search",
+            "--queue", "pailitao_aigc_l20z_subdomain",
+            "--name", "c2i-cfg-smoke",
+            "--dry-run", str(out_cfg),
+            "c2i/configs/pix256_xl.yaml",
+            "--ckpt", str(fake_ckpt),
+        ],
+        cwd=repo,
+    )
+    assert r_cfg.returncode == 0, r_cfg.stderr
+    assert "job_name=pixeldit-c2i-cfg-smoke" in r_cfg.stdout
+    cfg_run_sh = (out_cfg / "_nebula" / "run.sh").read_text(encoding="utf-8")
+    assert "PIXELDIT_OSS_EVAL=1" in cfg_run_sh
+    assert "PIXELDIT_OSS_STAGE_CKPT=1" in cfg_run_sh
+    assert "PIXELDIT_OSS_DATA=none" in cfg_run_sh
+    assert "launch_c2i.sh cfg-search" in cfg_run_sh
+    assert f"{out_cfg}/inputs/eval.ckpt" in cfg_run_sh
 
 
 def test_live_h200_4slot_quota_cross_project_stop_and_resume_lineage(tmp_path):
