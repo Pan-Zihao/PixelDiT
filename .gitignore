@@ -1,2 +1,9 @@
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.tmp_opus_input.md
+.tmp_*
 c2i/train_logs/
+t2i/vis/
+outputs/
