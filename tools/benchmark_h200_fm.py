@@ -263,6 +263,7 @@ class Telemetry(pl.Callback):
     @torch.no_grad()
     def on_train_end(self, trainer, pl_module):
         self._stop_kineto()
+        pl_module._synchronize_ema()
         losses = torch.stack(self.losses)
         self.report["losses"] = [v if math.isfinite(v) else None for v in losses.tolist()]
         # Validate final weights, gradients, EMA and optimizer moments outside both windows.

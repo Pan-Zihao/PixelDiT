@@ -31,6 +31,9 @@ smoke="$OUT/run/exp_fm_smoke/last.ckpt"
 [[ -s "$smoke" ]] || { echo "Missing smoke checkpoint: $smoke" >&2; exit 1; }
 bash cluster/jobs/launch_c2i.sh predict "$config" --per_run_seed=false --seed_everything=5000 --tags.exp=fm_smoke \
     --ckpt_path="$smoke" --trainer.limit_predict_batches=1
+# Move ephemeral 12 GiB smoke checkpoint out of $OUT/run so background OSS sync never competes during timed benchmarks.
+mv "$smoke" /tmp/pixeldit_fm_smoke_last.ckpt
+smoke=/tmp/pixeldit_fm_smoke_last.ckpt
 
 # Fresh DDP, allocator and compiler state per variant. Keep the timed and Kineto windows separate.
 pixeldit_torchrun "$bench" fit --out "$results" --baseline --profiled
@@ -50,3 +53,6 @@ checkpoint="${checkpoint:-$smoke}"
 pixeldit_torchrun "$bench" predict --out "$results" --checkpoint "$checkpoint" --baseline
 pixeldit_torchrun "$bench" predict --out "$results" --checkpoint "$checkpoint"
 "$PIXELDIT_PY" "$bench" "${compare[@]}"
+# Remove large ephemeral smoke checkpoint & 50K npz archives after comparison so OSS upload stays fast & lightweight.
+rm -f "$OUT/run/exp_fm_smoke/last.ckpt" "$results"/exp_sample*/val_256_xl/predict*/output.npz "$results"/*_rank0_fp_endpoints.pt
+echo "=== STAGE4_H200_FM_BENCHMARK_DONE ==="

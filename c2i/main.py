@@ -209,7 +209,13 @@ class ReWriteRootDirCli(LightningCLI):
                 else:
                     logger.info("No checkpoint found for auto-resume, starting fresh training")
         
-        if os.path.exists(default_root_dir) and "debug" not in default_root_dir:
+        rank_env = os.environ.get('RANK') or os.environ.get('SLURM_PROCID') or '0'
+        try:
+            rank_int = int(rank_env)
+        except Exception:
+            rank_int = 0
+
+        if rank_int == 0 and os.path.exists(default_root_dir) and "debug" not in default_root_dir:
             if os.listdir(default_root_dir) and self.subcommand != "predict" and not is_resume and not auto_resume:
                 raise FileExistsError(f"{default_root_dir} already exists. Use --auto_resume=true to automatically resume, or specify --ckpt_path to resume from a specific checkpoint")
 
@@ -217,16 +223,9 @@ class ReWriteRootDirCli(LightningCLI):
 
         enable_per_run_seed = self._get(self.config_init, "per_run_seed", default=True)
         self.run_seed = None
-        rank_int = 0
         if enable_per_run_seed:
             # Use a shared seed for this launch and record it on rank zero.
             seed_file = os.path.join(default_root_dir, "run_seed.txt")
-
-            rank_env = os.environ.get('RANK') or os.environ.get('SLURM_PROCID') or '0'
-            try:
-                rank_int = int(rank_env)
-            except Exception:
-                rank_int = 0
 
             self.run_seed, seed_origin = _derive_run_seed(rank_int, seed_file)
             logger.info(
