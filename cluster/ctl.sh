@@ -258,11 +258,11 @@ sync_env_oss() {
         --exclude='*.pyc' \
         --exclude="${h3_dir#/}/lib/python3.12/site-packages" \
         --exclude="${h3_dir#/}/lib/python3.12/test" \
-        --exclude="${h3_dir#/}/include" \
         "${env_dir#/}" \
         "${h3_dir#/}/bin/python" \
         "${h3_dir#/}/bin/python3" \
         "${h3_dir#/}/bin/python3.12" \
+        "${h3_dir#/}/include" \
         "${h3_dir#/}/lib/python3.12" \
         "${h3_dir#/}/lib/libpython3.12.so"* \
         "${h3_dir#/}/lib/libffi.so"* \
@@ -278,9 +278,9 @@ sync_env_oss() {
         --exclude='*.pyc' \
         --exclude="${h3_dir#/}/lib/python3.12/site-packages" \
         --exclude="${h3_dir#/}/lib/python3.12/test" \
-        --exclude="${h3_dir#/}/include" \
         "${env_dir#/}" \
         "${h3_dir#/}/bin" \
+        "${h3_dir#/}/include" \
         "${h3_dir#/}/lib"
 
     local sz
