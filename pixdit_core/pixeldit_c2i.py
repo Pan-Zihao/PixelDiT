@@ -1,7 +1,9 @@
+from typing import Callable, Optional
+
 import numpy as np
 import torch
 import torch.nn as nn
-from typing import Optional
+from torch.fx.experimental.symbolic_shapes import guard_scalar
 
 from pixdit_core.modules import (
     ClassEmbedder,
@@ -15,7 +17,27 @@ from pixdit_core.modules import (
     get_2d_sincos_pos_embed,
     get_2d_sincos_pos_embed_from_grid,
     precompute_freqs_cis_2d,
+    rotary_cos_sin,
 )
+
+
+@torch.compiler.assume_constant_result
+def _build_rotary_cache_entry(rope_fn: Callable, dim: int, height: int, width: int, device: torch.device):
+    # This table depends only on the static head geometry and the runtime cache key.
+    # Evaluate polar once at trace time, keeping complex tensors out of cold graphs too.
+    # Materialize normal tensors so inference-first models can subsequently train.
+    with torch.inference_mode(False):
+        return rotary_cos_sin(rope_fn(dim, height, width).to(device))
+
+
+def _cached_rotary(cache: dict, rope_fn: Callable, dim: int, height: int, width: int, device: torch.device):
+    key = (height, width, device)
+    if key not in cache:
+        # Guard only the table geometry when Dynamo generalizes input shapes.
+        cache[key] = _build_rotary_cache_entry(
+            rope_fn, guard_scalar(dim), guard_scalar(height), guard_scalar(width), device
+        )
+    return cache[key]
 
 
 class PatchTokenEmbedder(nn.Module):
@@ -147,12 +169,7 @@ class PiTBlock(nn.Module):
         self._rope_fn = rope_fn if rope_fn is not None else precompute_freqs_cis_2d
 
     def _fetch_pos(self, height: int, width: int, device):
-        key = (height, width)
-        if key in self._pos_cache:
-            return self._pos_cache[key].to(device)
-        pos = self._rope_fn(self.attn_dim // self.num_heads, height, width).to(device)
-        self._pos_cache[key] = pos
-        return pos
+        return _cached_rotary(self._pos_cache, self._rope_fn, self.attn_dim // self.num_heads, height, width, device)
 
     def forward(self, x: torch.Tensor, s_cond: torch.Tensor, image_height: int, image_width: int, patch_size: int, mask=None) -> torch.Tensor:
         BL, P2, C = x.shape
@@ -242,12 +259,9 @@ class PixDiT(nn.Module):
         self.precompute_pos = dict()
 
     def fetch_pos(self, height, width, device):
-        if (height, width) in self.precompute_pos:
-            return self.precompute_pos[(height, width)].to(device)
-        else:
-            pos = precompute_freqs_cis_2d(self.hidden_size // self.num_groups, height, width).to(device)
-            self.precompute_pos[(height, width)] = pos
-            return pos
+        return _cached_rotary(
+            self.precompute_pos, precompute_freqs_cis_2d, self.hidden_size // self.num_groups, height, width, device
+        )
 
     def initialize_weights(self):
         w = self.s_embedder.proj.weight.data
@@ -265,10 +279,23 @@ class PixDiT(nn.Module):
             nn.init.zeros_(block.adaLN_modulation[0].weight)
             nn.init.zeros_(block.adaLN_modulation[0].bias)
 
+    def _patchify(self, x: torch.Tensor) -> torch.Tensor:
+        B, C, H, W = x.shape
+        p = self.patch_size
+        Hs, Ws = H // p, W // p
+        # Keep the channel-first column layout and strides consumed by s_embedder.
+        columns = x.reshape(B, C, Hs, p, Ws, p).permute(0, 1, 3, 5, 2, 4).contiguous()
+        return columns.view(B, C * p * p, Hs * Ws).transpose(1, 2)
+
+    def _unpatchify(self, pixels: torch.Tensor, B: int, H: int, W: int) -> torch.Tensor:
+        p, C = self.patch_size, self.out_channels
+        pixels = pixels.reshape(B, H // p, W // p, p, p, C)
+        return pixels.permute(0, 5, 1, 3, 2, 4).contiguous().view(B, C, H, W)
+
     def forward(self, x, t, y, s=None, mask=None):
         B, _, H, W = x.shape
         pos = self.fetch_pos(H // self.patch_size, W // self.patch_size, x.device)
-        x_patches = torch.nn.functional.unfold(x, kernel_size=self.patch_size, stride=self.patch_size).transpose(1, 2)
+        x_patches = self._patchify(x)
         t_emb = self.t_embedder(t.view(-1)).view(B, -1, self.hidden_size)
         y_emb = self.y_embedder(y).view(B, 1, self.hidden_size)
         c = nn.functional.silu(t_emb + y_emb)
@@ -283,9 +310,4 @@ class PixDiT(nn.Module):
         for blk in self.pixel_blocks:
             x_pixels = blk(x_pixels, s_cond, H, W, self.patch_size, mask)
         x_pixels = self.final_layer(x_pixels)
-        C_out = self.out_channels
-        P2 = self.patch_size * self.patch_size
-        x_pixels = x_pixels.view(B, length, P2, C_out).permute(0, 3, 2, 1).contiguous()
-        x_pixels = x_pixels.view(B, C_out * P2, length)
-        x_img = torch.nn.functional.fold(x_pixels, (H, W), kernel_size=self.patch_size, stride=self.patch_size)
-        return x_img
+        return self._unpatchify(x_pixels, B, H, W)

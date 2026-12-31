@@ -1,5 +1,5 @@
 import math
-from typing import Tuple
+from typing import Tuple, Union
 
 import numpy as np
 import torch
@@ -162,17 +162,24 @@ def precompute_freqs_cis_ex2d(dim: int, height: int, width:int, theta: float = 1
     return freqs_cis
 
 
+def rotary_cos_sin(freqs_cis: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Broadcastable real components for [batch, tokens, heads, channels] pairs."""
+    cs = torch.view_as_real(freqs_cis)
+    return cs[..., 0][None, :, None, :].contiguous(), cs[..., 1][None, :, None, :].contiguous()
+
+
 def apply_rotary_emb(
     xq: torch.Tensor,
     xk: torch.Tensor,
-    freqs_cis: torch.Tensor,
+    freqs_cis: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    freqs_cis = freqs_cis[None, :, None, :]
-    xq_ = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2))
-    xk_ = torch.view_as_complex(xk.float().reshape(*xk.shape[:-1], -1, 2))
-    xq_out = torch.view_as_real(xq_ * freqs_cis).flatten(3)
-    xk_out = torch.view_as_real(xk_ * freqs_cis).flatten(3)
-    return xq_out.type_as(xq), xk_out.type_as(xk)
+    cos, sin = freqs_cis if isinstance(freqs_cis, tuple) else rotary_cos_sin(freqs_cis)
+
+    def rotate(x: torch.Tensor) -> torch.Tensor:
+        a, b = x.float().reshape(*x.shape[:-1], -1, 2).unbind(-1)
+        return torch.stack((a * cos - b * sin, a * sin + b * cos), dim=-1).flatten(3).type_as(x)
+
+    return rotate(xq), rotate(xk)
 
 
 class RotaryAttention(nn.Module):

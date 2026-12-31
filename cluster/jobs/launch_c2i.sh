@@ -19,8 +19,33 @@ CFG_ABS="$PIXELDIT_ROOT/$CFG_REL"
 RUN_DIR="$OUT/run"
 mkdir -p "$RUN_DIR"
 
-cd "$PIXELDIT_ROOT/c2i"
-pixeldit_torchrun main.py "$SUBCMD" \
+cd "$PIXELDIT_ROOT"
+export PYTHONPATH="$PIXELDIT_ROOT:$PIXELDIT_ROOT/c2i"
+if [[ "$SUBCMD" == predict ]]; then
+    set -- --return_predictions=false "$@"
+else
+    # Only supply a default for a configured logger with no explicit location.
+    logger_override=false
+    for arg in "$@"; do
+        case "$arg" in
+            --trainer.logger|--trainer.logger=*|--trainer.logger.init_args.save_dir|--trainer.logger.init_args.save_dir=*)
+                logger_override=true ;;
+        esac
+    done
+    if ! "$logger_override" && "$PIXELDIT_PY" - "$CFG_ABS" <<'PY'
+import sys
+import yaml
+
+with open(sys.argv[1]) as config:
+    logger = yaml.safe_load(config)["trainer"].get("logger")
+sys.exit(0 if isinstance(logger, dict) and "save_dir" not in (logger.get("init_args") or {}) else 1)
+PY
+    then
+        set -- --trainer.logger.init_args.save_dir="$RUN_DIR" "$@"
+    fi
+fi
+
+pixeldit_torchrun "$PIXELDIT_ROOT/c2i/main.py" "$SUBCMD" \
     -c "$CFG_ABS" \
     --trainer.num_nodes=1 \
     --trainer.devices="$NPROC_PER_NODE" \

@@ -40,7 +40,8 @@ class SimpleEMA(Callback):
         super().__init__()
         self.decay = decay
         self.every_n_steps = every_n_steps
-        self._stream = torch.cuda.Stream()
+        self._stream: Optional[torch.cuda.Stream] = None
+        self._done_event: Optional[torch.cuda.Event] = None
         self.previous_step = 0
         self.net_params = []
         self.ema_params = []
@@ -55,17 +56,37 @@ class SimpleEMA(Callback):
         self.net_params = [param for param, _ in pairs]
         self.ema_params = [ema_param for _, ema_param in pairs]
 
-    def ema_step(self):
-        @torch.no_grad()
-        def ema_update(ema_model_tuple, current_model_tuple, decay):
-            torch._foreach_mul_(ema_model_tuple, decay)
-            torch._foreach_add_(ema_model_tuple, current_model_tuple, alpha=(1.0 - decay))
+        assert self.ema_params and self.ema_params[0].dtype == torch.float32
+        dev = self.net_params[0].device
+        self._stream = torch.cuda.Stream(device=dev) if dev.type == "cuda" else None
+        self._done_event = torch.cuda.Event() if self._stream is not None else None
 
-        if self._stream is not None:
-            self._stream.wait_stream(torch.cuda.current_stream())
+    @torch.no_grad()
+    def _update(self) -> None:
+        torch._foreach_mul_(self.ema_params, self.decay)
+        torch._foreach_add_(self.ema_params, self.net_params, alpha=1.0 - self.decay)
+
+    def ema_step(self) -> None:
+        if self._stream is None:
+            self._update()
+            return
+        self._stream.wait_stream(torch.cuda.current_stream(self._stream.device))
         with torch.cuda.stream(self._stream):
-            ema_update(self.ema_params, self.net_params, self.decay)
-        assert self.ema_params[0].dtype == torch.float32
+            self._update()
+            self._done_event.record(self._stream)
+
+    def wait_on_current_stream(self) -> None:
+        """Fence parameter writes without stalling the host or the next backward."""
+        if self._done_event is not None:
+            torch.cuda.current_stream(self._stream.device).wait_event(self._done_event)
+
+    def synchronize(self) -> None:
+        if self._stream is not None:
+            self._stream.synchronize()
+
+    def on_exception(self, trainer: Trainer, pl_module: LightningModule, exception: BaseException) -> None:
+        # Lightning 2.5 dispatches exceptions directly to callbacks.
+        self.synchronize()
 
     def on_train_batch_end(
         self,
@@ -84,11 +105,13 @@ class SimpleEMA(Callback):
     def state_dict(self) -> Dict[str, Any]:
         return {
             "decay": self.decay,
+            "previous_step": self.previous_step,
             "every_n_steps": self.every_n_steps,
         }
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
         self.decay = state_dict["decay"]
+        self.previous_step = state_dict.get("previous_step", 0)
         self.every_n_steps = state_dict["every_n_steps"]
 
 
@@ -106,7 +129,31 @@ class CheckpointHook(ModelCheckpoint):
         pl_module: LightningModule,
         checkpoint: Dict[str, Any],
     ) -> None:
-        checkpoint.pop("callbacks", None)
+        checkpoint["callbacks"] = {
+            key: state for key, state in checkpoint.get("callbacks", {}).items()
+            if key == SimpleEMA.__qualname__
+        }
+
+    def on_train_batch_end(
+        self,
+        trainer: Trainer,
+        pl_module: LightningModule,
+        outputs: STEP_OUTPUT,
+        batch: Any,
+        batch_idx: int,
+    ) -> None:
+        super().on_train_batch_end(trainer, pl_module, outputs, batch, batch_idx)
+        # Ensure max_steps runs (e.g., 400,320 with every_n_train_steps=10,000) never lose final steps.
+        if (
+            trainer.max_steps is not None
+            and trainer.max_steps > 0
+            and trainer.global_step >= trainer.max_steps
+            and self._last_global_step_saved != trainer.global_step
+        ):
+            monitor_candidates = self._monitor_candidates(trainer)
+            self._save_topk_checkpoint(trainer, monitor_candidates)
+            self._save_last_checkpoint(trainer, monitor_candidates)
+            self._last_global_step_saved = trainer.global_step
 
 
 class SaveImagesHook(Callback):
@@ -141,7 +188,7 @@ class SaveImagesHook(Callback):
     def save_image(self, trainer, pl_module, images, metadatas):
         images = images.permute(0, 2, 3, 1).cpu().numpy()
         for sample, metadata in zip(images, metadatas):
-            save_fn = metadata.pop("save_fn", None)
+            save_fn = metadata.get("save_fn", None)
             if save_fn:
                 self.executor_pool.submit(save_fn, sample, metadata, self.target_dir)
 

@@ -66,8 +66,8 @@ export OMP_NUM_THREADS=4
 export OPENBLAS_NUM_THREADS=4
 export MKL_NUM_THREADS=4
 export TORCH_NCCL_ASYNC_ERROR_HANDLING="${TORCH_NCCL_ASYNC_ERROR_HANDLING:-1}"
-export TORCH_NCCL_AVOID_RECORD_STREAMS="${TORCH_NCCL_AVOID_RECORD_STREAMS:-1}"
-export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}}"
+unset PYTORCH_CUDA_ALLOC_CONF
 export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 export HF_HUB_OFFLINE=1
 export HF_ENDPOINT=https://hf-mirror.com
@@ -129,7 +129,7 @@ pixeldit_require_snapshot() {
     : "${OUT:?Use cluster/ctl.sh}" "${GIT_COMMIT:?}"
     [[ "$OUT" == "$PIXELDIT_BASE"/outputs/pixeldit/* &&
        "$PIXELDIT_ROOT" == "$OUT/_code" &&
-       "$PWD" == "$PIXELDIT_ROOT" &&
+       ( "$PWD" == "$PIXELDIT_ROOT" || "$PWD" == "$PIXELDIT_ROOT/"* ) &&
        ! -L "$PIXELDIT_ROOT" &&
        $(stat -c %A -- "$PIXELDIT_ROOT") != *w* &&
        "$GIT_COMMIT" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ &&

@@ -1,17 +1,22 @@
 # Modified from https://github.com/MCG-NJU/PixNerd
 
-from typing import Callable, Iterable, Any, Optional, Union, Sequence, Mapping, Dict
+from typing import Callable, Dict, Iterable, Optional, Sequence, Union
 import os.path
 import copy
+import random
+
+import numpy as np
 import torch
 import torch.nn as nn
+import torch.distributed as dist
 import lightning.pytorch as pl
-from lightning.pytorch.utilities.types import OptimizerLRScheduler, STEP_OUTPUT
+from lightning.pytorch.utilities.types import OptimizerLRScheduler
 from torch.optim.lr_scheduler import LRScheduler
 from torch.optim import Optimizer
 from lightning.pytorch.callbacks import Callback
 
-from .diffusion import BaseSampler, BaseTrainer
+from .data import DataModule
+from .diffusion import BaseSampler, BaseTrainer, REPATrainer
 from .utils import SimpleEMA, copy_params, filter_nograd_tensors, no_grad, record_metric, TimeProfiler
 
 
@@ -51,12 +56,27 @@ class LabelConditioner(BaseConditioner):
     def __init__(self, num_classes: int):
         super().__init__()
         self.null_condition = num_classes
+        self._null_scalar_cache: Dict[torch.device, torch.Tensor] = {}
+
+    @staticmethod
+    def _get_target_device(y=None) -> torch.device:
+        if isinstance(y, torch.Tensor):
+            return y.device
+        if torch.cuda.is_available():
+            return torch.device("cuda", torch.cuda.current_device())
+        return torch.device("cpu")
 
     def _impl_condition(self, y, metadata):
-        return torch.tensor(y).long().cuda()
+        dev = self._get_target_device(y)
+        if isinstance(y, torch.Tensor):
+            return y.to(device=dev, dtype=torch.long, non_blocking=True)
+        return torch.as_tensor(y, dtype=torch.long).to(device=dev, non_blocking=True)
 
     def _impl_uncondition(self, y, metadata):
-        return torch.full((len(y),), self.null_condition, dtype=torch.long).cuda()
+        dev = self._get_target_device(y)
+        if dev not in self._null_scalar_cache:
+            self._null_scalar_cache[dev] = torch.tensor(self.null_condition, dtype=torch.long, device=dev)
+        return self._null_scalar_cache[dev].expand(len(y))
 
 
 class LightningModel(pl.LightningModule):
@@ -100,6 +120,24 @@ class LightningModel(pl.LightningModule):
         self.profiling_warmup_steps = profiling_warmup_steps
         self.log_grad_norm = log_grad_norm
         self.profiler = None
+        self._scale_255_cache: Dict[torch.device, torch.Tensor] = {}
+        self._last_grad_norm: Optional[torch.Tensor] = None
+        self._resume_rng: Optional[dict] = None
+
+    def on_after_batch_transfer(self, batch, dataloader_idx: int):
+        x, y, metadata = batch
+        if x.dtype == torch.uint8:
+            if self._trainer is None or not self.trainer.training:
+                raise ValueError("uint8 image transfer is supported only for training")
+            if x.device not in self._scale_255_cache:
+                self._scale_255_cache[x.device] = torch.tensor(255.0, device=x.device, dtype=torch.float32)
+            raw = torch.div(x.float(), self._scale_255_cache[x.device])
+            x = (raw - 0.5) / 0.5
+            if isinstance(self.diffusion_trainer, REPATrainer):
+                metadata = dict(metadata, raw_image=raw)
+        elif not torch.is_floating_point(x):
+            raise ValueError(f"Expected floating point inputs, got {x.dtype}")
+        return x, y, metadata
 
     def configure_model(self) -> None:
         self.trainer.strategy.barrier()
@@ -123,6 +161,28 @@ class LightningModel(pl.LightningModule):
                 if params:
                     param_groups.append({"params": params, **extra})
         optimizer: torch.optim.Optimizer = self.optimizer(param_groups)
+        if isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW)):
+            def _align_fused_optimizer_state(opt: torch.optim.Optimizer, state_dict: dict) -> dict:
+                saved_groups = state_dict.get("param_groups")
+                if not isinstance(saved_groups, list) or len(saved_groups) != len(opt.param_groups):
+                    return state_dict
+                migrated = []
+                for saved, live in zip(saved_groups, opt.param_groups):
+                    live_fused = bool(live.get("fused", False))
+                    saved_fused = bool(saved.get("fused", False))
+                    if saved_fused and not live_fused:
+                        raise RuntimeError(
+                            "Reverse checkpoint migration from fused=True to non-fused Adam/AdamW is unsupported; "
+                            "resume with fused=true or migrate optimizer state explicitly."
+                        )
+                    if live_fused and not saved_fused:
+                        migrated.append(dict(saved, fused=True, foreach=False))
+                    else:
+                        migrated.append(saved)
+                state_dict["param_groups"] = migrated
+                return state_dict
+
+            optimizer.register_load_state_dict_pre_hook(_align_fused_optimizer_state)
         if self.lr_scheduler is None:
             return dict(
                 optimizer=optimizer
@@ -137,16 +197,30 @@ class LightningModel(pl.LightningModule):
                 ),
             )
 
+    def _synchronize_ema(self) -> None:
+        if self.ema_tracker is not None:
+            self.ema_tracker.synchronize()
+
+    def on_exception(self, exception: BaseException) -> None:
+        self._synchronize_ema()
+
     def on_validation_start(self) -> None:
+        self._synchronize_ema()
         self.ema_denoiser.to(torch.float32)
 
     def on_predict_start(self) -> None:
+        self._synchronize_ema()
         self.ema_denoiser.to(torch.float32)
 
     # sanity check before training start
     def on_train_start(self) -> None:
         self.ema_denoiser.to(torch.float32)
-        self.ema_tracker.setup_models(net=self.denoiser, ema_net=self.ema_denoiser)
+        if self.ema_tracker is not None:
+            self.ema_tracker.setup_models(net=self.denoiser, ema_net=self.ema_denoiser)
+        if self._resume_rng is not None:
+            # Setup hooks between checkpoint loading and training may draw random numbers.
+            self._restore_rng(self._resume_rng)
+            self._resume_rng = None
         
         resumed = (getattr(self, "global_step", 0) or 0) > 0 or getattr(self.trainer, "ckpt_path", None) is not None
         if resumed and self.override_lr_on_resume is not None:
@@ -171,6 +245,7 @@ class LightningModel(pl.LightningModule):
             )
     
     def on_train_end(self) -> None:
+        self._synchronize_ema()
         if self.profiler:
             self.profiler.summary()
 
@@ -194,7 +269,7 @@ class LightningModel(pl.LightningModule):
         else:
             loss = self.diffusion_trainer(self.denoiser, self.ema_denoiser, self.diffusion_sampler, x, condition, uncondition, metadata)
         
-        self.log_dict(loss, prog_bar=True, on_step=True, sync_dist=False)
+        self.log_dict(loss, on_step=True, on_epoch=False, prog_bar=False, sync_dist=False)
         
         if self.profiler:
             for key, value in loss.items():
@@ -225,6 +300,7 @@ class LightningModel(pl.LightningModule):
         return samples
 
     def state_dict(self, *args, destination=None, prefix="", keep_vars=False):
+        self._synchronize_ema()
         if destination is None:
             destination = {}
         self._save_to_state_dict(destination, prefix, keep_vars)
@@ -263,33 +339,94 @@ class LightningModel(pl.LightningModule):
             return
         self.ema_tracker.decay = new_decay
 
-    def _compute_grad_norm(self) -> float:
-        total_norm_sq = None
-        for parameter in self.parameters():
-            if parameter.grad is None:
-                continue
-            grad = parameter.grad.detach()
-            if total_norm_sq is None:
-                total_norm_sq = torch.zeros(1, device=grad.device, dtype=torch.float32)
-            total_norm_sq += torch.norm(grad.float(), 2) ** 2
-        if total_norm_sq is None:
-            return 0.0
-        return torch.sqrt(total_norm_sq).item()
-
     def on_before_optimizer_step(self, optimizer: Optimizer, optimizer_idx: Optional[int] = None) -> None:
+        if self.ema_tracker is not None:
+            self.ema_tracker.wait_on_current_stream()
         if optimizer_idx not in (None, 0):
             return
-
-        # Compute gradient norms only when logging is enabled.
-        if self.log_grad_norm:
-            grad_norm = self._compute_grad_norm()
-            self.log("train/grad_norm", grad_norm, on_step=True, prog_bar=False, sync_dist=False)
-
-        lrs = [group.get("lr", None) for group in optimizer.param_groups]
-        lrs = [lr for lr in lrs if lr is not None]
+        if self.global_step and (self.global_step + 1) % max(1, self.trainer.log_every_n_steps):
+            return
+        lrs = [g["lr"] for g in optimizer.param_groups if g.get("lr") is not None]
         if lrs:
-            mean_lr = sum(lrs) / len(lrs)
-            self.log("train/lr", mean_lr, on_step=True, prog_bar=False, sync_dist=False)
-
+            self.log("train/lr", sum(lrs) / len(lrs), on_step=True, prog_bar=False, sync_dist=False)
         if self.ema_tracker is not None:
-            self.log("train/ema_decay", float(self.ema_tracker.decay), on_step=True, prog_bar=False, sync_dist=False)
+            self.log("train/ema_decay", self.ema_tracker.decay, on_step=True, prog_bar=False, sync_dist=False)
+
+    def configure_gradient_clipping(
+        self,
+        optimizer: Optimizer,
+        gradient_clip_val: Optional[float] = None,
+        gradient_clip_algorithm: Optional[str] = None,
+    ) -> None:
+        # Lightning invokes this after on_before_optimizer_step, even with no clipping.
+        val = gradient_clip_val if gradient_clip_val is not None else (self.trainer.gradient_clip_val or 0.0)
+        if val <= 0 and not self.log_grad_norm:
+            return
+        algorithm = (gradient_clip_algorithm or self.trainer.gradient_clip_algorithm or "norm").lower()
+        fused = any(group.get("fused", False) for group in optimizer.param_groups)
+        direct = fused and self.trainer.precision == "bf16-mixed"
+        plugin = self.trainer.precision_plugin
+        if self.log_grad_norm and not (direct and val > 0 and algorithm == "norm"):
+            grads = [p.grad for p in plugin.main_params(optimizer) if p.grad is not None]
+            self._log_norm(torch.nn.utils.get_total_norm(grads))
+        if val <= 0:
+            return
+        if not direct:
+            return super().configure_gradient_clipping(optimizer, gradient_clip_val, gradient_clip_algorithm)
+
+        # Lightning 2.5 rejects optimizers that can unscale, even for unscaled BF16.
+        assert getattr(plugin, "scaler", None) is None
+        params = list(plugin.main_params(optimizer))
+        if algorithm == "norm":
+            total_norm = torch.nn.utils.clip_grad_norm_(params, val)
+            self._last_grad_norm = total_norm
+            if self.log_grad_norm:
+                self._log_norm(total_norm)
+        elif algorithm == "value":
+            torch.nn.utils.clip_grad_value_(params, val)
+        else:
+            raise ValueError(f"Unsupported gradient_clip_algorithm: {algorithm}")
+
+    def _log_norm(self, norm: torch.Tensor) -> None:
+        self.log("train/grad_norm", norm, on_step=True, prog_bar=False, sync_dist=False)
+
+    @staticmethod
+    def _restore_rng(state: dict) -> None:
+        random.setstate(state["python"])
+        np.random.set_state(state["numpy"])
+        torch.set_rng_state(state["torch"].cpu())
+        if state["cuda"] is not None:
+            torch.cuda.set_rng_state(state["cuda"].cpu(), device=torch.cuda.current_device())
+
+    def on_save_checkpoint(self, checkpoint: dict) -> None:
+        self._synchronize_ema()
+        dm = getattr(self._trainer, "datamodule", None)
+        if isinstance(dm, DataModule):
+            # Both Lightning's CombinedLoader and DataModule use the same committed cursor.
+            checkpoint[type(dm).__qualname__] = dm.state_dict()
+
+        kind, keys, *tail = np.random.get_state()
+        state = {
+            "python": random.getstate(),
+            "numpy": (kind, keys.tolist(), *tail),  # keep checkpoints weights_only compatible
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
+        }
+        if dist.is_initialized():
+            states = [None] * dist.get_world_size()
+            dist.all_gather_object(states, state)
+        else:
+            states = [state]
+        checkpoint["rng_by_rank"] = states
+
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        states = checkpoint.get("rng_by_rank")
+        # Prediction and standalone evaluation must retain their own fixed seeds.
+        if not states or (self._trainer is not None and not self.trainer.training):
+            return
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        world_size = dist.get_world_size() if dist.is_initialized() else 1
+        if len(states) != world_size:
+            raise ValueError("Exact training resume requires the original RNG world size")
+        self._resume_rng = states[rank]
+        self._restore_rng(self._resume_rng)

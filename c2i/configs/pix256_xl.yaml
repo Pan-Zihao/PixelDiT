@@ -38,7 +38,7 @@ trainer:
          save_dir: val_256_xl
          save_compressed: true
 model:
-  enable_profiling: true
+  enable_profiling: false
   profiling_print_freq: 1000
   profiling_warmup_steps: 100
   override_lr_on_resume: null

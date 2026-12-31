@@ -344,38 +344,55 @@ class FlowDPMSolverSampler(BaseSampler):
         timesteps = torch.cat([timesteps, torch.tensor([1.0])], dim=0)
         self.timesteps = shift_respace_fn(timesteps, self.timeshift)
 
+    def _guidance_schedule(self, dtype: torch.dtype) -> List[float]:
+        # Compare in the solver's actual dtype, including rounded BF16 endpoints.
+        steps_cpu = self.timesteps.to(device="cpu", dtype=dtype)
+        in_interval = (
+            (steps_cpu[:-1] > self.guidance_interval_min)
+            & (steps_cpu[:-1] < self.guidance_interval_max)
+        ).tolist()
+        values = self.guidance if isinstance(self.guidance, list) else [self.guidance] * self.num_steps
+        if len(values) != self.num_steps:
+            raise ValueError("guidance must have one entry per solver step")
+        return [g if active else 1.0 for g, active in zip(values, in_interval)]
+
     def _impl_sampling(self, net, noise, condition, uncondition):
-        batch_size = noise.shape[0]
-        steps = self.timesteps.to(noise.device, noise.dtype)
+        _, xs, vs = self.forward(net, noise, condition, uncondition, True, True)
+        return xs, vs
+
+    @torch.autocast("cuda", dtype=torch.bfloat16)
+    def forward(self, net, noise, condition, uncondition, return_x_trajs=False, return_v_trajs=False):
+        guidance = self._guidance_schedule(noise.dtype)
+        steps = self.timesteps.to(noise.device, noise.dtype, non_blocking=True)
         cfg_condition = torch.cat([uncondition, condition], dim=0)
-
         x = noise
-        x_trajs = [noise]
-        v_trajs = []
+        x_trajs = [noise] if return_x_trajs else None
+        v_trajs = [] if return_v_trajs else None
         v_prev = None
-        for i, (t_cur, t_next) in enumerate(zip(steps[:-1], steps[1:])):
+        for t_cur, t_next, g in zip(steps[:-1], steps[1:], guidance):
             dt = t_next - t_cur
-            t_cur = t_cur.repeat(batch_size)
-
             cfg_x = torch.cat([x, x], dim=0)
-            cfg_t = t_cur.repeat(2)
+            cfg_t = t_cur.repeat(noise.shape[0]).repeat(2)
             out = net(cfg_x, cfg_t, cfg_condition)
-            if self.guidance_interval_min < t_cur[0] < self.guidance_interval_max:
-                guidance = self.guidance
-                out = self.guidance_fn(out, guidance)
-            else:
-                out = self.guidance_fn(out, 1.0)
-            v = out
-
+            v = self.guidance_fn(out, g)
             if v_prev is None:
                 x = x + v * dt
             else:
                 x = x + dt * (1.5 * v - 0.5 * v_prev)
             v_prev = v
-            x_trajs.append(x)
-            v_trajs.append(v)
-        v_trajs.append(torch.zeros_like(x))
-        return x_trajs, v_trajs
+            if x_trajs is not None:
+                x_trajs.append(x)
+            if v_trajs is not None:
+                v_trajs.append(v)
+        if v_trajs is not None:
+            v_trajs.append(torch.zeros_like(x))
+        if x_trajs is not None and v_trajs is not None:
+            return x, x_trajs, v_trajs
+        if x_trajs is not None:
+            return x, x_trajs
+        if v_trajs is not None:
+            return x, v_trajs
+        return x
 
 
 def constant(alpha, sigma):
@@ -384,6 +401,43 @@ def constant(alpha, sigma):
 
 def time_shift_fn(t, timeshift=1.0):
     return t / (t + (1 - t) * timeshift)
+
+
+def _fm_inputs(x: Tensor, scheduler: BaseScheduler, lognorm_t: bool, timeshift: float):
+    """Both objectives draw time and noise after BaseTrainer's conditioning dropout."""
+    if lognorm_t:
+        base_t = torch.randn((x.shape[0],), device=x.device, dtype=torch.float32).sigmoid()
+    else:
+        base_t = torch.rand((x.shape[0],), device=x.device, dtype=torch.float32)
+    t = time_shift_fn(base_t, timeshift).to(x.dtype)
+    noise = torch.randn_like(x)
+    alpha, dalpha = scheduler.alpha(t), scheduler.dalpha(t)
+    sigma, dsigma = scheduler.sigma(t), scheduler.dsigma(t)
+    x_t = alpha * x + noise * sigma
+    v_t = dalpha * x + dsigma * noise
+    return x_t, t, v_t, alpha, sigma
+
+
+class FMTrainer(BaseTrainer):
+    def __init__(
+        self,
+        scheduler: BaseScheduler,
+        loss_weight_fn: Callable = constant,
+        lognorm_t: bool = True,
+        timeshift: float = 1.0,
+        null_condition_p: float = 0.1,
+    ):
+        super().__init__(null_condition_p=null_condition_p)
+        self.scheduler = scheduler
+        self.loss_weight_fn = loss_weight_fn
+        self.lognorm_t = lognorm_t
+        self.timeshift = timeshift
+
+    def _impl_trainstep(self, net, ema_net, solver, x, y, metadata=None):
+        x_t, t, v_t, alpha, sigma = _fm_inputs(x, self.scheduler, self.lognorm_t, self.timeshift)
+        out = net(x_t, t, y)
+        fm_loss = (self.loss_weight_fn(alpha, sigma) * (out - v_t) ** 2).mean()
+        return {"fm_loss": fm_loss, "loss": fm_loss}
 
 
 class DINOv2(nn.Module):
@@ -507,20 +561,7 @@ class REPATrainer(BaseTrainer):
 
     def _impl_trainstep(self, net, ema_net, solver, x, y, metadata=None):
         raw_images = metadata["raw_image"]
-        batch_size, c, height, width = x.shape
-        if self.lognorm_t:
-            base_t = torch.randn((batch_size), device=x.device, dtype=torch.float32).sigmoid()
-        else:
-            base_t = torch.rand((batch_size), device=x.device, dtype=torch.float32)
-        t = time_shift_fn(base_t, self.timeshift).to(x.dtype)
-        noise = torch.randn_like(x)
-        alpha = self.scheduler.alpha(t)
-        dalpha = self.scheduler.dalpha(t)
-        sigma = self.scheduler.sigma(t)
-        dsigma = self.scheduler.dsigma(t)
-
-        x_t = alpha * x + noise * sigma
-        v_t = dalpha * x + dsigma * noise
+        x_t, t, v_t, alpha, sigma = _fm_inputs(x, self.scheduler, self.lognorm_t, self.timeshift)
 
         src_feature = []
 
@@ -564,7 +605,7 @@ class REPATrainer(BaseTrainer):
         return out
 
     def state_dict(self, *args, destination=None, prefix="", keep_vars=False):
-        self.proj.state_dict(
+        return self.proj.state_dict(
             destination=destination,
             prefix=prefix + "proj.",
             keep_vars=keep_vars,

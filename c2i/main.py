@@ -4,10 +4,9 @@ import os
 import sys
 import torch
 import time
-import glob
+import re
 from pathlib import Path
 from typing import Any, Union
-import random
 import hashlib
 from datetime import datetime
 
@@ -134,39 +133,53 @@ class ReWriteRootDirCli(LightningCLI):
         parser.add_argument("--per_run_seed", type=bool, default=True, help=("Enable per-run random seed (synced across ranks)"),)
 
     def find_latest_checkpoint(self, checkpoint_dir: str) -> Union[str, None]:
-        """Find the latest checkpoint in the given directory"""
-        if not os.path.exists(checkpoint_dir):
+        """Rank complete local training checkpoints by saved step, including versioned last*.ckpt."""
+        ckpt_dir = Path(checkpoint_dir)
+        if not ckpt_dir.is_dir():
             return None
-        
-        import re
-        
-        checkpoint_files = glob.glob(os.path.join(checkpoint_dir, "*.ckpt"))
-        if not checkpoint_files:
+        pattern = re.compile(r"(?:last|epoch=\d+-step=\d+)(?:-v\d+)?\.ckpt")
+        candidates = [p for p in sorted(ckpt_dir.glob("*.ckpt")) if pattern.fullmatch(p.name)]
+        if not candidates:
             return None
-        
-        step_pattern = re.compile(r'epoch=\d+-step=(\d+)')
-        ckpts_with_steps = []
-        
-        for ckpt in checkpoint_files:
-            match = step_pattern.search(os.path.basename(ckpt))
-            if match:
-                ckpts_with_steps.append((int(match.group(1)), ckpt))
-        
-        if not ckpts_with_steps:
-            checkpoint_files.sort(key=os.path.getmtime, reverse=True)
-        else:
-            checkpoint_files = [ckpt for _, ckpt in sorted(ckpts_with_steps, key=lambda x: x[0], reverse=True)]
-        
-        for ckpt in checkpoint_files:
+
+        required_keys = {
+            "global_step",
+            "state_dict",
+            "loops",
+            "optimizer_states",
+            "lr_schedulers",
+            "pytorch-lightning_version",
+        }
+        latest, best_step = None, -1
+        for path in candidates:
             try:
-                torch.load(ckpt, map_location='cpu', weights_only=False)
-                logger.info(f"Found valid checkpoint: {ckpt}")
-                return ckpt
-            except:
-                logger.warning(f"Corrupted checkpoint: {ckpt}")
+                # Read metadata without copying every XL optimizer state into each rank.
+                try:
+                    ckpt = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+                except RuntimeError:
+                    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+                if not isinstance(ckpt, dict):
+                    raise ValueError("checkpoint payload is not a dict")
+                missing = required_keys.difference(ckpt.keys())
+                if missing:
+                    raise ValueError(f"incomplete training checkpoint, missing keys: {sorted(missing)}")
+                step = ckpt["global_step"]
+                if type(step) is not int or step < 0:
+                    raise ValueError(f"invalid global_step {step!r}")
+                opt_states = ckpt["optimizer_states"]
+                if not isinstance(opt_states, list) or len(opt_states) == 0:
+                    raise ValueError("empty optimizer_states in training checkpoint")
+            except Exception as exc:
+                logger.warning("Skipping invalid checkpoint %s: %s", path, exc)
                 continue
-        
-        return None
+            if step > best_step:
+                best_step, latest = step, str(path)
+        if latest is None:
+            raise RuntimeError(
+                f"Found {len(candidates)} checkpoint file(s) in {checkpoint_dir}, but none were valid "
+                f"full training checkpoints; refusing to silently restart from scratch."
+            )
+        return latest
 
     def instantiate_trainer(self, **kwargs: Any) -> Trainer:
         config_trainer = self._get(self.config_init, "trainer", default={})
@@ -284,4 +297,4 @@ if __name__ == "__main__":
     cli = ReWriteRootDirCli(LightningModel, DataModule,
                             auto_configure_optimizers=False,
                             save_config_callback=ReWriteRootSaveConfigCallback,
-                            save_config_kwargs={"overwrite": True})
+                            save_config_kwargs={"overwrite": True, "save_to_log_dir": False})

@@ -441,27 +441,34 @@ PY
             printf 'rm -f /tmp/pixeldit_oss/code.tar\n'
             printf 'chmod -R a-w "$OUT/_code" && chmod a-w "$OUT/GIT_COMMIT"\n'
             cat <<'OSS_PREFLIGHT'
-if oss ls "$OSS_RUN/outputs/run/" >/dev/null 2>&1; then
-  if oss ls "$OSS_RUN/outputs/run/" 2>/dev/null | grep -q "oss://"; then
-    echo "[$(date -u +%FT%TZ)] Restoring prior OSS run outputs for preemption recovery..." | tee -a "$JOB_LOG_FILE"
-    mkdir -p "$OUT/run"
-    oss_pull_dir "$OSS_RUN/outputs/run/" "$OUT/run/" || {
-      echo "[$(date -u +%FT%TZ)] ERROR: failed to restore prior OSS run outputs" | tee -a "$JOB_LOG_FILE" >&2
-      exit 1
-    }
-    # Quarantine any checkpoint file lacking its atomic _OSS_COMPLETE sidecar sentinel.
-    while IFS= read -r ckpt_file; do
-      [[ -f "$ckpt_file" ]] || continue
-      if [[ ! -f "${ckpt_file}._OSS_COMPLETE" ]]; then
-        mkdir -p "$OUT/run/_quarantine_incomplete"
-        mv "$ckpt_file" "$OUT/run/_quarantine_incomplete/$(basename "$ckpt_file").$(date +%s)"
-        echo "[preflight] Quarantined incomplete checkpoint without _OSS_COMPLETE: $ckpt_file" | tee -a "$JOB_LOG_FILE"
-      else
-        rel="${ckpt_file#"$OUT/"}"
-        touch "/tmp/pixeldit_oss/synced_$(printf '%s' "$rel" | tr '/' '_')"
+oss_ls_rc=0
+oss_ls_out=$(oss ls "$OSS_RUN/outputs/run/" 2>&1) || oss_ls_rc=$?
+if (( oss_ls_rc != 0 )); then
+  echo "[$(date -u +%FT%TZ)] ERROR: failed to query prior OSS run outputs (rc=$oss_ls_rc): $oss_ls_out" | tee -a "$JOB_LOG_FILE" >&2
+  exit 1
+fi
+if printf '%s\n' "$oss_ls_out" | grep -q "oss://"; then
+  echo "[$(date -u +%FT%TZ)] Restoring prior OSS run outputs for preemption recovery..." | tee -a "$JOB_LOG_FILE"
+  mkdir -p "$OUT/run"
+  oss_pull_dir "$OSS_RUN/outputs/run/" "$OUT/run/" || {
+    echo "[$(date -u +%FT%TZ)] ERROR: failed to restore prior OSS run outputs" | tee -a "$JOB_LOG_FILE" >&2
+    exit 1
+  }
+  # Quarantine any checkpoint file lacking its atomic _OSS_COMPLETE sidecar sentinel.
+  while IFS= read -r ckpt_file; do
+    [[ -f "$ckpt_file" ]] || continue
+    if [[ ! -f "${ckpt_file}._OSS_COMPLETE" ]]; then
+      mkdir -p "$OUT/run/_quarantine_incomplete"
+      mv "$ckpt_file" "$OUT/run/_quarantine_incomplete/$(basename "$ckpt_file").$(date +%s)"
+      echo "[preflight] Quarantined incomplete checkpoint without _OSS_COMPLETE: $ckpt_file" | tee -a "$JOB_LOG_FILE"
+    else
+      rel="${ckpt_file#"$OUT/"}"
+      sig=$(stat -c '%s:%Y' "$ckpt_file" 2>/dev/null || true)
+      if [[ -n "$sig" ]]; then
+        printf '%s' "$sig" > "/tmp/pixeldit_oss/synced_$(printf '%s' "$rel" | tr '/' '_')"
       fi
-    done < <(find "$OUT/run" -maxdepth 4 -type f \( -name '*.ckpt' -o -name '*.pth' \) ! -path '*/_quarantine_incomplete/*')
-  fi
+    fi
+  done < <(find "$OUT/run" -maxdepth 4 -type f \( -name '*.ckpt' -o -name '*.pth' \) ! -path '*/_quarantine_incomplete/*')
 fi
 sync_one_ckpt_atomic() {
   local ckpt="$1"
@@ -485,7 +492,10 @@ sync_outputs_once() {
   local blocking="${1:-}"
   (
     if [[ "$blocking" == "--blocking" ]]; then
-      flock -w 15 9 || exit 0
+      if ! flock -w 15 9; then
+        echo "[sync] ERROR: blocking sync timed out waiting for lock" >&2
+        exit 1
+      fi
     else
       flock -n 9 || exit 0
     fi
@@ -875,10 +885,13 @@ launch_job() {
         fi
     fi
 
+    snapshot "$output"
     local oss_dinov2=0
     case "$job" in
         c2i)
-            oss_dinov2=1
+            if grep -Eq '^[^#]*(DINOv2|REPATrainer)' "$code/$cfg"; then
+                oss_dinov2=1
+            fi
             if [[ "$oss_data" == "auto" ]]; then
                 if [[ "$cfg" == *512* ]]; then oss_data="in512"; else oss_data="in256"; fi
             fi
@@ -888,14 +901,16 @@ launch_job() {
             [[ "$oss_data" == "auto" ]] && oss_data="none"
             ;;
         *)
-            [[ "$oss_data" == "auto" ]] && oss_data="none"
-            if [[ "$oss_data" == "in256" || "$oss_data" == "in512" ]]; then
+            if [[ "$cfg" == cluster/jobs/benchmark_h200_fm.sh ]]; then
+                [[ "$oss_data" == "auto" ]] && oss_data="in256"
+            elif [[ "$oss_data" == "auto" ]]; then
+                oss_data="none"
+            elif [[ "$oss_data" == "in256" || "$oss_data" == "in512" ]]; then
                 oss_dinov2=1
             fi
             ;;
     esac
 
-    snapshot "$output"
     submit_oneshot "$queue" "$gpus" "$job_name" "$user_id" "$dry_run" "$body" "$quota_mode" "" 0 "$oss_data" "$oss_dinov2"
 }
 
