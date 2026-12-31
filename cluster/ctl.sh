@@ -889,6 +889,9 @@ launch_job() {
             ;;
         *)
             [[ "$oss_data" == "auto" ]] && oss_data="none"
+            if [[ "$oss_data" == "in256" || "$oss_data" == "in512" ]]; then
+                oss_dinov2=1
+            fi
             ;;
     esac
 
