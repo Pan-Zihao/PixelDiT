@@ -253,13 +253,16 @@ VERIFIED_CKPT=""
 if VERIFIED_CKPT=$(resolve_completed_checkpoint); then
     echo "[auto-resume] verified completed training ($VERIFIED_CKPT); skipping fit and proceeding directly to post-training CFG search."
 else
+    mkdir -p "$EXP_DIR"
+    rm -f "$EXP_DIR/.preempt_request" "$EXP_DIR/.preempted"
     PREEMPT_SIGNALED=0
     TORCHRUN_PID=""
     _fwd_preempt() {
         PREEMPT_SIGNALED=1
-        if [[ -n "$TORCHRUN_PID" ]]; then
-            kill -TERM "$TORCHRUN_PID" 2>/dev/null || true
-        fi
+        # Coordinate graceful preemption via file marker so CheckpointHook flushes
+        # atomic last.ckpt across all ranks without killing DataLoader workers via killpg.
+        mkdir -p "$EXP_DIR" 2>/dev/null || true
+        : > "$EXP_DIR/.preempt_request" 2>/dev/null || true
     }
     trap _fwd_preempt TERM INT
     pixeldit_torchrun "$PIXELDIT_ROOT/c2i/main.py" fit \
@@ -283,6 +286,7 @@ else
         fi
     done
     trap - TERM INT
+    rm -f "$EXP_DIR/.preempt_request"
 
     if [[ -f "$EXP_DIR/.preempted" ]]; then
         rm -f "$EXP_DIR/.preempted"

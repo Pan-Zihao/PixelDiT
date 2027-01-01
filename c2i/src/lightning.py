@@ -16,7 +16,7 @@ from torch.optim import Optimizer
 from lightning.pytorch.callbacks import Callback
 
 from .data import DataModule
-from .diffusion import BaseSampler, BaseTrainer, REPATrainer, RGTrainer
+from .diffusion import BaseSampler, BaseTrainer, FMTrainer, REPATrainer, RGTrainer, _get_prediction_type
 from .utils import SimpleEMA, copy_params, filter_nograd_tensors, no_grad, record_metric, TimeProfiler
 
 
@@ -123,6 +123,7 @@ class LightningModel(pl.LightningModule):
         self._scale_255_cache: Dict[torch.device, torch.Tensor] = {}
         self._last_grad_norm: Optional[torch.Tensor] = None
         self._resume_rng: Optional[dict] = None
+        self._fm_resume_passes = 0
 
     def on_after_batch_transfer(self, batch, dataloader_idx: int):
         x, y, metadata = batch
@@ -227,6 +228,15 @@ class LightningModel(pl.LightningModule):
             # Setup hooks between checkpoint loading and training may draw random numbers.
             self._restore_rng(self._resume_rng)
             self._resume_rng = None
+            if isinstance(self.diffusion_trainer, FMTrainer):
+                # DDP rebuilds its reduction buckets after the first backward.
+                # PyTorch 2.9.1 reuses the cold positional-cache graph twice before
+                # tracing the steady-state graph, which has different BF16 rounding.
+                compiled = getattr(self.denoiser, "_compiled_call_impl", None) is not None or hasattr(
+                    self.denoiser, "_orig_mod"
+                )
+                ddp = isinstance(self.trainer.model, nn.parallel.DistributedDataParallel)
+                self._fm_resume_passes = min(self.global_step, 2 if compiled else int(ddp))
         
         resumed = (getattr(self, "global_step", 0) or 0) > 0 or getattr(self.trainer, "ckpt_path", None) is not None
         if resumed and self.override_lr_on_resume is not None:
@@ -256,6 +266,26 @@ class LightningModel(pl.LightningModule):
             self.profiler.summary()
 
 
+    def forward(self, x, condition, uncondition, metadata):
+        return self.diffusion_trainer(
+            self.denoiser, self.ema_denoiser, self.diffusion_sampler, x, condition, uncondition, metadata
+        )
+
+    def on_train_batch_start(self, batch, batch_idx):
+        if not self._fm_resume_passes:
+            return
+        # Prime only the graph and reducer. Reuse the current batch without
+        # advancing the data cursor, RNG, optimizer, EMA or training step.
+        x, y, metadata = batch
+        with torch.random.fork_rng(devices=[x.device] if x.is_cuda else []):
+            for _ in range(self._fm_resume_passes):
+                with self.trainer.precision_plugin.train_step_context():
+                    condition, uncondition = self.conditioner(y, metadata)
+                    loss = self.trainer.model(x, condition, uncondition, metadata)["loss"]
+                loss.backward()
+                self.zero_grad(set_to_none=True)
+        self._fm_resume_passes = 0
+
     def training_step(self, batch, batch_idx):
         if self.profiler:
             self.profiler.start_step()
@@ -282,9 +312,9 @@ class LightningModel(pl.LightningModule):
         
         if self.profiler:
             with self.profiler.profile("training/diffusion_forward"):
-                loss = self.diffusion_trainer(self.denoiser, self.ema_denoiser, self.diffusion_sampler, x, condition, uncondition, metadata)
+                loss = self.forward(x, condition, uncondition, metadata)
         else:
-            loss = self.diffusion_trainer(self.denoiser, self.ema_denoiser, self.diffusion_sampler, x, condition, uncondition, metadata)
+            loss = self.forward(x, condition, uncondition, metadata)
         
         self.log_dict(loss, on_step=True, on_epoch=False, prog_bar=False, sync_dist=False)
         
@@ -415,8 +445,16 @@ class LightningModel(pl.LightningModule):
         if state["cuda"] is not None:
             torch.cuda.set_rng_state(state["cuda"].cpu(), device=torch.cuda.current_device())
 
+    def _checkpoint_prediction_type(self) -> str:
+        pred_type = _get_prediction_type(self.denoiser)
+        ema_type = _get_prediction_type(self.ema_denoiser)
+        if ema_type != pred_type:
+            raise ValueError(f"prediction_type mismatch: denoiser={pred_type!r}, ema_denoiser={ema_type!r}")
+        return pred_type
+
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         self._synchronize_ema()
+        checkpoint["prediction_type"] = self._checkpoint_prediction_type()
         dm = getattr(self._trainer, "datamodule", None)
         if isinstance(dm, DataModule):
             # Both Lightning's CombinedLoader and DataModule use the same committed cursor.
@@ -437,6 +475,11 @@ class LightningModel(pl.LightningModule):
         checkpoint["rng_by_rank"] = states
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
+        pred_type = self._checkpoint_prediction_type()
+        if "prediction_type" in checkpoint and str(checkpoint["prediction_type"]) != pred_type:
+            raise ValueError(
+                f"prediction_type mismatch: checkpoint={checkpoint['prediction_type']!r}, denoiser={pred_type!r}"
+            )
         states = checkpoint.get("rng_by_rank")
         # Prediction and standalone evaluation must retain their own fixed seeds.
         if not states or (self._trainer is not None and not self.trainer.training):

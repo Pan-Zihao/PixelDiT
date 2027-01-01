@@ -271,6 +271,7 @@ class CheckpointHook(ModelCheckpoint):
 
     COMPLETION_MARKER_NAME = "train_complete.json"
     PREEMPT_SENTINEL_NAME = ".preempted"
+    PREEMPT_REQUEST_NAME = ".preempt_request"
 
     def __init__(
         self,
@@ -303,10 +304,17 @@ class CheckpointHook(ModelCheckpoint):
             self._sigterm_installed = False
 
     def _preempt_requested_global(self, pl_module: LightningModule) -> bool:
+        local_req = bool(self._stop_requested)
+        if (
+            not local_req
+            and self.dirpath
+            and (not dist.is_initialized() or dist.get_rank() == 0)
+        ):
+            local_req = (Path(self.dirpath) / self.PREEMPT_REQUEST_NAME).exists()
         if not dist.is_initialized():
-            return self._stop_requested
+            return local_req
         device = pl_module.device if dist.get_backend() == "nccl" else torch.device("cpu")
-        flag = torch.tensor(int(self._stop_requested), device=device, dtype=torch.int32)
+        flag = torch.tensor(int(local_req), device=device, dtype=torch.int32)
         dist.all_reduce(flag, op=dist.ReduceOp.MAX)
         return bool(flag.item())
 
@@ -427,6 +435,7 @@ class CheckpointHook(ModelCheckpoint):
                         },
                         Path(self.dirpath) / self.PREEMPT_SENTINEL_NAME,
                     )
+                    (Path(self.dirpath) / self.PREEMPT_REQUEST_NAME).unlink(missing_ok=True)
                 if dist.is_initialized():
                     dist.barrier()
         finally:

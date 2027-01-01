@@ -8,12 +8,26 @@ from typing import Callable, List, Optional, Union
 import torch
 import torch.nn as nn
 from torch import Tensor
+from torch.fx.experimental.symbolic_shapes import guard_scalar
 from torchvision.transforms import Normalize
 from timm.data.constants import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 
 from .utils import no_grad
 
 logger = logging.getLogger(__name__)
+
+
+def _get_prediction_type(net) -> str:
+    """Resolve the raw output convention through nested compile and DDP wrappers."""
+    while True:
+        orig = getattr(net, "_orig_mod", getattr(net, "module", net))
+        if orig is net:
+            break
+        net = orig
+    pred_type = str(getattr(net, "prediction_type", "v"))
+    if pred_type not in ("v", "x"):
+        raise ValueError(f"Expected prediction_type 'v' or 'x', got {pred_type!r}")
+    return pred_type
 
 
 class BaseScheduler:
@@ -93,13 +107,49 @@ class BaseSampler(nn.Module):
         num_steps: int = 250,
         guidance: Union[float, List[float]] = 1.0,
         *args,
+        eval_sigma_min: float = 1e-6,
         **kwargs,
     ):
         super().__init__()
+        if not eval_sigma_min > 0.0:
+            raise ValueError("eval_sigma_min must be positive")
+        self.eval_sigma_min = float(eval_sigma_min)
         self.num_steps = num_steps
         self.guidance = guidance
         self.guidance_fn = guidance_fn
         self.scheduler = scheduler
+
+    @torch.compiler.assume_constant_result
+    def _guidance_mask(self, dtype: torch.dtype, start: float, end: float) -> List[bool]:
+        # The grid is fixed at construction. Compare on CPU in the solver's actual
+        # dtype (including rounded BF16 endpoints), outside the compiled step loop.
+        steps = self.timesteps[:-1].to(device="cpu", dtype=dtype)
+        return ((steps > start) & (steps < end)).tolist()
+
+    def _guidance_schedule(self, dtype: torch.dtype) -> List[float]:
+        # Different grids with the same shape must not reuse a compiled interval mask.
+        if torch.compiler.is_compiling():
+            guard_scalar(self.timeshift)
+            guard_scalar(self.last_step)
+        in_interval = self._guidance_mask(
+            dtype, guard_scalar(self.guidance_interval_min), guard_scalar(self.guidance_interval_max)
+        )
+        values = self.guidance if isinstance(self.guidance, list) else [self.guidance] * self.num_steps
+        if len(values) != self.num_steps:
+            raise ValueError("guidance must have one entry per solver step")
+        return [g if active else 1.0 for g, active in zip(values, in_interval)]
+
+    def _to_velocity(self, out: Tensor, x: Tensor, t: Tensor, pred_type: str) -> Tensor:
+        if pred_type == "v":
+            return out
+        sigma = self.scheduler.sigma(t.float()).float().clamp_min(self.eval_sigma_min)
+        return (out.float() - x.float()) / sigma
+
+    def _guided_velocity(self, out, cfg_x, cfg_t, pred_type, g):
+        if pred_type == "v":
+            return self.guidance_fn(out, g)
+        out_v = self._to_velocity(out, cfg_x, cfg_t, pred_type)
+        return self.guidance_fn(out_v, g).to(cfg_x.dtype)
 
     def _impl_sampling(self, net, noise, condition, uncondition):
         raise NotImplementedError
@@ -179,8 +229,10 @@ class EulerSampler(BaseSampler):
             logger.warning("current sampler is ODE sampler, but w_scheduler is enabled")
 
     def _impl_sampling(self, net, noise, condition, uncondition):
+        pred_type = _get_prediction_type(net)
+        guidance = self._guidance_schedule(noise.dtype)
         batch_size = noise.shape[0]
-        steps = self.timesteps.to(noise.device, noise.dtype)
+        steps = self.timesteps.to(noise.device, noise.dtype, non_blocking=True)
         cfg_condition = torch.cat([uncondition, condition], dim=0)
         x = noise
         x_trajs = [noise]
@@ -199,12 +251,7 @@ class EulerSampler(BaseSampler):
             cfg_x = torch.cat([x, x], dim=0)
             cfg_t = t_cur.repeat(2)
             out = net(cfg_x, cfg_t, cfg_condition)
-            if self.guidance_interval_min < t_cur[0] < self.guidance_interval_max:
-                guidance = self.guidance
-                out = self.guidance_fn(out, guidance)
-            else:
-                out = self.guidance_fn(out, 1.0)
-            v = out
+            v = self._guided_velocity(out, cfg_x, cfg_t, pred_type, guidance[i])
             s = ((1 / dalpha_over_alpha) * v - x) / (sigma ** 2 - (1 / dalpha_over_alpha) * dsigma_mul_sigma)
             if i < self.num_steps - 1:
                 x = self.step_fn(x, v, dt, s=s, w=w)
@@ -255,8 +302,10 @@ class HeunSampler(BaseSampler):
             logger.warning("current sampler is ODE sampler, but w_scheduler is enabled")
 
     def _impl_sampling(self, net, noise, condition, uncondition):
+        pred_type = _get_prediction_type(net)
         batch_size = noise.shape[0]
-        steps = self.timesteps.to(noise.device)
+        steps = self.timesteps.to(noise.device, non_blocking=True)
+        guidance = self._guidance_schedule(steps.dtype)
         cfg_condition = torch.cat([uncondition, condition], dim=0)
         x = noise
         v_hat, s_hat = 0.0, 0.0
@@ -281,12 +330,7 @@ class HeunSampler(BaseSampler):
                 cfg_x = torch.cat([x, x], dim=0)
                 cfg_t_cur = t_cur.repeat(2)
                 out = net(cfg_x, cfg_t_cur, cfg_condition)
-                if self.guidance_interval_min < t_cur[0] < self.guidance_interval_max:
-                    guidance = self.guidance
-                    out = self.guidance_fn(out, guidance)
-                else:
-                    out = self.guidance_fn(out, 1.0)
-                v = out
+                v = self._guided_velocity(out, cfg_x, cfg_t_cur, pred_type, guidance[i])
                 s = (alpha_over_dalpha * v - x) / (sigma ** 2 - (alpha_over_dalpha) * dsigma_mul_sigma)
             else:
                 v = v_hat
@@ -296,12 +340,7 @@ class HeunSampler(BaseSampler):
                 cfg_x_hat = torch.cat([x_hat, x_hat], dim=0)
                 cfg_t_hat = t_hat.repeat(2)
                 out = net(cfg_x_hat, cfg_t_hat, cfg_condition)
-                if self.guidance_interval_min < t_hat[0] < self.guidance_interval_max:
-                    guidance = self.guidance
-                    out = self.guidance_fn(out, guidance)
-                else:
-                    out = self.guidance_fn(out, 1.0)
-                v_hat = out
+                v_hat = self._guided_velocity(out, cfg_x_hat, cfg_t_hat, pred_type, guidance[i + 1])
                 s_hat = (
                     (alpha_over_dalpha_hat) * v_hat - x_hat
                 ) / (sigma_hat ** 2 - (alpha_over_dalpha_hat) * dsigma_mul_sigma_hat)
@@ -344,24 +383,13 @@ class FlowDPMSolverSampler(BaseSampler):
         timesteps = torch.cat([timesteps, torch.tensor([1.0])], dim=0)
         self.timesteps = shift_respace_fn(timesteps, self.timeshift)
 
-    def _guidance_schedule(self, dtype: torch.dtype) -> List[float]:
-        # Compare in the solver's actual dtype, including rounded BF16 endpoints.
-        steps_cpu = self.timesteps.to(device="cpu", dtype=dtype)
-        in_interval = (
-            (steps_cpu[:-1] > self.guidance_interval_min)
-            & (steps_cpu[:-1] < self.guidance_interval_max)
-        ).tolist()
-        values = self.guidance if isinstance(self.guidance, list) else [self.guidance] * self.num_steps
-        if len(values) != self.num_steps:
-            raise ValueError("guidance must have one entry per solver step")
-        return [g if active else 1.0 for g, active in zip(values, in_interval)]
-
     def _impl_sampling(self, net, noise, condition, uncondition):
         _, xs, vs = self.forward(net, noise, condition, uncondition, True, True)
         return xs, vs
 
     @torch.autocast("cuda", dtype=torch.bfloat16)
     def forward(self, net, noise, condition, uncondition, return_x_trajs=False, return_v_trajs=False):
+        pred_type = _get_prediction_type(net)
         guidance = self._guidance_schedule(noise.dtype)
         steps = self.timesteps.to(noise.device, noise.dtype, non_blocking=True)
         cfg_condition = torch.cat([uncondition, condition], dim=0)
@@ -374,7 +402,7 @@ class FlowDPMSolverSampler(BaseSampler):
             cfg_x = torch.cat([x, x], dim=0)
             cfg_t = t_cur.repeat(noise.shape[0]).repeat(2)
             out = net(cfg_x, cfg_t, cfg_condition)
-            v = self.guidance_fn(out, g)
+            v = self._guided_velocity(out, cfg_x, cfg_t, pred_type, g)
             if v_prev is None:
                 x = x + v * dt
             else:
@@ -403,10 +431,23 @@ def time_shift_fn(t, timeshift=1.0):
     return t / (t + (1 - t) * timeshift)
 
 
-def _fm_inputs(x: Tensor, scheduler: BaseScheduler, lognorm_t: bool, timeshift: float):
+def _fm_inputs(
+    x: Tensor,
+    scheduler: BaseScheduler,
+    lognorm_t: bool,
+    timeshift: float,
+    logit_mean: float = 0.0,
+    logit_std: float = 1.0,
+):
     """Both objectives draw time and noise after BaseTrainer's conditioning dropout."""
+    if not logit_std > 0.0:
+        raise ValueError("logit_std must be positive")
     if lognorm_t:
-        base_t = torch.randn((x.shape[0],), device=x.device, dtype=torch.float32).sigmoid()
+        if logit_mean == 0.0 and logit_std == 1.0:
+            base_t = torch.randn((x.shape[0],), device=x.device, dtype=torch.float32).sigmoid()
+        else:
+            z = torch.randn((x.shape[0],), device=x.device, dtype=torch.float32)
+            base_t = (z * float(logit_std) + float(logit_mean)).sigmoid()
     else:
         base_t = torch.rand((x.shape[0],), device=x.device, dtype=torch.float32)
     t = time_shift_fn(base_t, timeshift).to(x.dtype)
@@ -426,17 +467,45 @@ class FMTrainer(BaseTrainer):
         lognorm_t: bool = True,
         timeshift: float = 1.0,
         null_condition_p: float = 0.1,
+        logit_mean: float = 0.0,
+        logit_std: float = 1.0,
+        loss_exponent: float = 2.0,
+        train_sigma_min: float = 0.05,
     ):
         super().__init__(null_condition_p=null_condition_p)
+        if not logit_std > 0.0:
+            raise ValueError("logit_std must be positive")
+        if not train_sigma_min > 0.0:
+            raise ValueError("train_sigma_min must be positive")
         self.scheduler = scheduler
         self.loss_weight_fn = loss_weight_fn
         self.lognorm_t = lognorm_t
         self.timeshift = timeshift
+        self.logit_mean = float(logit_mean)
+        self.logit_std = float(logit_std)
+        self.loss_exponent = float(loss_exponent)
+        self.train_sigma_min = float(train_sigma_min)
 
     def _impl_trainstep(self, net, ema_net, solver, x, y, metadata=None):
-        x_t, t, v_t, alpha, sigma = _fm_inputs(x, self.scheduler, self.lognorm_t, self.timeshift)
+        x_t, t, v_t, alpha, sigma = _fm_inputs(
+            x, self.scheduler, self.lognorm_t, self.timeshift, self.logit_mean, self.logit_std
+        )
         out = net(x_t, t, y)
-        fm_loss = (self.loss_weight_fn(alpha, sigma) * (out - v_t) ** 2).mean()
+        pred_type = _get_prediction_type(net)
+        if pred_type == "v" and self.loss_exponent == 2.0:
+            fm_loss = (self.loss_weight_fn(alpha, sigma) * (out - v_t) ** 2).mean()
+        elif pred_type == "v":
+            w_exp = sigma.float().clamp_min(self.train_sigma_min).pow(2.0 - self.loss_exponent)
+            base_w = self.loss_weight_fn(alpha, sigma)
+            fm_loss = (base_w * w_exp * (out.float() - v_t.float()) ** 2).mean()
+        else:
+            # Cap the weight only. The minimizer must remain the exact clean image.
+            if self.loss_exponent == 0.0:
+                w_exp = 1.0
+            else:
+                w_exp = sigma.float().clamp_min(self.train_sigma_min).pow(-self.loss_exponent)
+            base_w = self.loss_weight_fn(alpha, sigma)
+            fm_loss = (base_w * w_exp * (out.float() - x.float()) ** 2).mean()
         return {"fm_loss": fm_loss, "loss": fm_loss}
 
 
@@ -487,6 +556,8 @@ class RGTrainer(BaseTrainer):
         return (self.rg_scale > 1.0) and (int(global_step) >= self.rg_start_step)
 
     def _impl_trainstep(self, net, ema_net, solver, x, y, metadata=None):
+        if _get_prediction_type(net) != "v":
+            raise NotImplementedError("RGTrainer requires prediction_type='v'")
         bsz = x.shape[0]
         if self.rep_drop_p > 0.0:
             drop_r = torch.rand((bsz,), device=x.device) < self.rep_drop_p

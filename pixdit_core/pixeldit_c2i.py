@@ -218,8 +218,12 @@ class PixDiT(nn.Module):
         use_pixel_abs_pos=True,
         pit_adaln_post_modulation=False,
         bottleneck_dim: Optional[int] = None,
+        prediction_type: str = "v",
     ):
         super().__init__()
+        if prediction_type not in ("v", "x"):
+            raise ValueError(f"Expected prediction_type 'v' or 'x', got {prediction_type!r}")
+        self.prediction_type = str(prediction_type)
         self.in_channels = int(in_channels)
         self.out_channels = int(in_channels)
         self.hidden_size = int(hidden_size)

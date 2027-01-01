@@ -44,6 +44,7 @@ for _p in (str(ROOT), str(ROOT / "c2i")):
         sys.path.insert(0, _p)
 
 from src.data import eval_collate_fn  # noqa: E402
+from src.diffusion import _get_prediction_type  # noqa: E402
 from src.lightning import LabelConditioner, fp2uint8  # noqa: E402
 from tools.cfg_search import UNITS, distributed_search  # noqa: E402
 
@@ -106,6 +107,8 @@ def compute_eval_fingerprint(
     num_images: Optional[int] = None,
     interval_min: Optional[float] = None,
     interval_max: Optional[float] = None,
+    prediction_type: str = "v",
+    eval_sigma_min: float = 1e-6,
 ) -> str:
     """Deterministic fingerprint binding CFG-search cache logs to exact weights/config/metric inputs."""
     payload = {
@@ -114,12 +117,15 @@ def compute_eval_fingerprint(
         "ref_stats": _file_head_tail_digest(ref_stats_path),
         "weights": _file_head_tail_digest(weights_path),
         "seed": int(seed),
+        "prediction_type": prediction_type,
         "eval_original_model": bool(eval_original_model),
         "num_images": num_images,
         "interval_min": interval_min,
         "interval_max": interval_max,
         "metric_protocol": "adm_fid_f64_isc_shuffled_10split_v1",
     }
+    if prediction_type == "x":
+        payload["eval_sigma_min"] = float(eval_sigma_min)
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:24]
 
 
@@ -180,8 +186,15 @@ def _resolve_seed(cli_seed: Optional[int], cfg: dict) -> int:
     return int(raw)
 
 
-def _extract_model_state_dict(ckpt_path: str, *, use_ema: bool = True) -> Dict[str, torch.Tensor]:
+def _extract_model_state_dict(
+    ckpt_path: str, *, prediction_type: str, use_ema: bool = True
+) -> Dict[str, torch.Tensor]:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt_pred_type = ckpt.get("prediction_type")
+    if ckpt_pred_type is not None and str(ckpt_pred_type) != prediction_type:
+        raise ValueError(
+            f"prediction_type mismatch: checkpoint {ckpt_path}={ckpt_pred_type!r}, denoiser={prediction_type!r}"
+        )
     state_dict = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
     prefix = "ema_denoiser." if use_ema else "denoiser."
     extracted: Dict[str, torch.Tensor] = {}
@@ -491,6 +504,8 @@ def main() -> None:
     stats_path = _resolve_stats_path(args.ref_stats, image_size)
 
     if args.print_fingerprint:
+        denoiser_args = model_cfg["denoiser"].get("init_args") or {}
+        sampler_args = model_cfg["diffusion_sampler"].get("init_args") or {}
         print(
             compute_eval_fingerprint(
                 config_path=args.config,
@@ -502,6 +517,8 @@ def main() -> None:
                 num_images=args.num_images,
                 interval_min=args.interval_min,
                 interval_max=args.interval_max,
+                prediction_type=denoiser_args.get("prediction_type", "v"),
+                eval_sigma_min=sampler_args.get("eval_sigma_min", 1e-6),
             )
         )
         return
@@ -528,7 +545,9 @@ def main() -> None:
 
         torch.set_float32_matmul_precision("medium")
         denoiser = _instantiate(model_cfg["denoiser"])
-        state = _extract_model_state_dict(args.ckpt, use_ema=not args.eval_original_model)
+        state = _extract_model_state_dict(
+            args.ckpt, prediction_type=_get_prediction_type(denoiser), use_ema=not args.eval_original_model
+        )
         denoiser.load_state_dict(state, strict=True)
         denoiser.requires_grad_(False).eval().to(device=device, dtype=torch.float32)
         if not args.no_compile and device.type == "cuda":
