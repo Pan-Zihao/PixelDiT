@@ -4,8 +4,8 @@
 - **Decoupled Interface (`pixdit_core/pixeldit_c2i.py`)**:
   - Patch-level encoder $E_\theta$ (26 `AugmentedDiTBlock`s, $D=1152$) produces patch tokens $h \in \mathbb{R}^{B \times N \times D}$.
   - **Implicit Latent Bottleneck (RG Eq. 4)**:
-    $$u = h W_{\text{down}} \in \mathbb{R}^{B \times N \times d}, \qquad r = u W_{\text{up}} \in \mathbb{R}^{B \times N \times D}, \qquad d = 128 \ll D = 1152,$$
-    implemented via `nn.Linear(D, d, bias=False)` + `nn.Linear(d, D, bias=False)` (`+0.295M` params, `+0.037%` over 797.4M; `xavier_uniform_` init).
+    $$u = h W_{\text{down}} \in \mathbb{R}^{B \times N \times d}, \qquad r = u W_{\text{up}} \in \mathbb{R}^{B \times N \times D}, \qquad d = 256 \ll D = 1152,$$
+    implemented via `nn.Linear(D, d, bias=False)` + `nn.Linear(d, D, bias=False)` (`+0.590M` params, `+0.074%` over 797.4M; `xavier_uniform_` init; scaled from RG-B's `d=128` at `D=768` to `d=256` for XL `D=1152`).
   - **Representation Dropout ($p_{\text{rep}} = 0.1$)**: applied strictly *before* adding timestep conditioning `s = silu(t_emb + r)`, so dropped samples (`r = 0`) yield `s = silu(t_emb)` — giving the 4-block PiT decoder $D_\theta(x_t, t, \varnothing)$ timestep $t$ with zero encoder representation and zero class information.
 - **Guidance Objective (`RGTrainer` in `c2i/src/diffusion.py`, RG Eq. 5)**:
   - PixelDiT uses direct $v$-prediction ($\mathbf{v} = \mathbf{x} - \boldsymbol{\epsilon}$):
@@ -13,9 +13,9 @@
     applied to samples with `(~drop_r) & (t > t_min)` for `global_step >= rg_start_step`; samples outside the interval, with `drop_r == True`, or during warm-up use plain target $\mathbf{v}$.
   - **PixelDiT-XL 80ep Adaptations vs RG Table 9**:
     - Retains PixelDiT's controlled baseline recipe (`lognorm_t` $\operatorname{logit}(t) \sim \mathcal{N}(0, 1^2)$ vs JiT's $\mathcal{N}(-0.8, 0.8^2)$, `global_bs=256`, `lr=1e-4`, 80 epochs = `400,320` steps, `seed=5000`, no REPA).
-    - `rg_start_step=50040` (10 epochs = 12.5% of 80ep = `2×` RG Table 9's 25,020 warm-up steps at `bs=1024`; RG Appendix A.5 confirms `< 0.01` FID sensitivity across 0–30 warm-up epochs).
+    - `rg_start_step=50040` (10 epochs = 12.5% of 80ep = `2×` RG Table 9's 25,020 warm-up steps at `bs=1024`; `c2i/configs/pix256_xl_norepa_rg_start20ep.yaml` ablates `rg_start_step=100080` = 20 epochs = 25% of 80ep at `d=256`).
     - Default `teacher_mode: online` per RG Appendix A.5 (strictly better quality: `FID 3.18` vs `3.28`, `IS 272.3` vs `264.1`, AND avoids EMA lag on evolving representations while cutting teacher overhead by `-84.3%`); `teacher_mode: ema` (paper main-table default) remains selectable via a single YAML/CLI override.
-  - **Zero inference overhead**: inference runs standard `PixDiT.forward` (`rep_drop_mask=None`, `rg_teacher=False`, measured `311.35` vs `311.19` GFLOPs = `+0.05%`).
+  - **Zero inference overhead**: inference runs standard `PixDiT.forward` (`rep_drop_mask=None`, `rg_teacher=False`, measured `311.50` vs `311.19` GFLOPs = `+0.10%` at `d=256`).
 
 ## 2. Co-Designed Tier-A / Tier-B Lossless Acceleration & ~100% GPU Utilization
 1. **Tier-A Online Teacher Decoder-Only Mode (`teacher_mode="online"`, default)**:
@@ -31,7 +31,7 @@
    - `r * (~drop_r)` keeps all encoder/bottleneck parameters in autograd even if all samples drop $r$, preserving `DDP(find_unused_parameters=False)`.
 
 ## 3. Verified Acceptance Gates
-- `tools/compute_flops.py`: `797.7M` params (`+0.3M`), `311.35 GFLOPs` (`+0.16 GFLOPs`, `+0.05%`).
+- `tools/compute_flops.py`: `798.0M` params (`+0.59M`, `+0.074%`), `311.50 GFLOPs` (`+0.31 GFLOPs`, `+0.10%`) at `d=256` (`797.7M` / `311.35 GFLOPs` at `d=128`).
 - Naive 2-pass EMA teacher vs Tier-A fused `rg_teacher=True` & independent Eq. 5 reference: `max_abs_diff <= 1e-4`, `grad_cos >= 0.99999`.
 - `rg_scale=1.0, rep_drop_p=0.0`: bitwise-identical (`0.0` diff) to `FMTrainer`.
 - `fullgraph=True` compile (0 graph breaks) across student, fused EMA teacher, online decoder-only, and inference paths.

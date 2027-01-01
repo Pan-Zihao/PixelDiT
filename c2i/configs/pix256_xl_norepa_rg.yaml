@@ -1,7 +1,7 @@
 seed_everything: 5000
 per_run_seed: false
 tags:
-  exp: &exp pixeldit_c2i_rg_norepa_bs256
+  exp: &exp pixeldit_c2i_rg_bn256_norepa_bs256
 torch_hub_dir: null
 huggingface_cache_dir: null
 auto_resume: true
@@ -64,7 +64,7 @@ model:
       num_classes: 1000
       pixel_hidden_size: 16
       pit_adaln_post_modulation: false
-      bottleneck_dim: 128
+      bottleneck_dim: 256
   diffusion_trainer:
     class_path: src.diffusion.RGTrainer
     init_args:

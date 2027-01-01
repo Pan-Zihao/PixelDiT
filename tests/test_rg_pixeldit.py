@@ -36,6 +36,7 @@ from src.utils import CheckpointHook, SimpleEMA  # noqa: E402
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 DEVICES = ["cpu", pytest.param("cuda", marks=CUDA)]
 RG_CONFIG = ROOT / "c2i/configs/pix256_xl_norepa_rg.yaml"
+RG_START20_CONFIG = ROOT / "c2i/configs/pix256_xl_norepa_rg_start20ep.yaml"
 
 
 def _tiny_pixdit(*, bottleneck_dim: int | None = 8) -> PixDiT:
@@ -79,7 +80,7 @@ def test_rg_config_aligns_with_pixelu_and_paper_protocol():
     assert cfg["trainer"]["max_steps"] == 400320
 
     den = cfg["model"]["denoiser"]["init_args"]
-    assert den["bottleneck_dim"] == 128
+    assert den["bottleneck_dim"] == 256
     assert den["hidden_size"] == 1152 and den["patch_depth"] == 26 and den["pixel_depth"] == 4
 
     tr = cfg["model"]["diffusion_trainer"]
@@ -88,6 +89,18 @@ def test_rg_config_aligns_with_pixelu_and_paper_protocol():
     assert ta["rep_drop_p"] == 0.1 and ta["null_condition_p"] == 0.1
     assert ta["rg_scale"] == 1.4 and ta["rg_t_min"] == 0.3
     assert ta["rg_start_step"] == 50040 and ta["teacher_mode"] == "online"
+
+    cfg20 = yaml.safe_load(RG_START20_CONFIG.read_text(encoding="utf-8"))
+    assert cfg20["seed_everything"] == 5000 and cfg20["per_run_seed"] is False
+    assert cfg20["auto_resume"] is True and cfg20["data"]["seed"] == 5000
+    assert cfg20["trainer"]["limit_val_batches"] == 0
+    assert cfg20["trainer"]["val_check_interval"] is None
+    assert cfg20["trainer"]["max_steps"] == 400320
+    assert cfg20["model"]["denoiser"]["init_args"]["bottleneck_dim"] == 256
+    ta20 = cfg20["model"]["diffusion_trainer"]["init_args"]
+    assert ta20["rg_start_step"] == 100080 and ta20["rg_scale"] == 1.4
+    assert ta20["rg_t_min"] == 0.3 and ta20["rep_drop_p"] == 0.1
+    assert ta20["teacher_mode"] == "online"
 
 
 def test_rg_ema_teacher_requires_ema_tracker():
